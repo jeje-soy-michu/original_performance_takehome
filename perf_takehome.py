@@ -69,19 +69,21 @@ class KernelBuilder:
 
     def scratch_const(self, val, name=None):
         if val not in self.const_map:
-            addr = self.alloc_scratch(name)
+            addr = self.alloc_scratch(name, length=VLEN)
             self.add("load", ("const", addr, val))
             self.const_map[val] = addr
+
+            self.add("valu", ("vbroadcast", addr, addr))
+
         return self.const_map[val]
 
-    def build_hash(self, val_hash_addr, tmp1, tmp2, round, i):
+    def build_hash(self, val_hash_addr, tmp1, tmp2):
         slots = []
 
-        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
-            slots.append(("alu", (op1, tmp1, val_hash_addr, self.scratch_const(val1))))
-            slots.append(("alu", (op3, tmp2, val_hash_addr, self.scratch_const(val3))))
-            slots.append(("alu", (op2, val_hash_addr, tmp1, tmp2)))
-            slots.append(("debug", ("compare", val_hash_addr, (round, i, "hash_stage", hi))))
+        for op1, val1, op2, op3, val3 in HASH_STAGES:
+            slots.append(("valu", (op1, tmp1, val_hash_addr, self.scratch_const(val1))))
+            slots.append(("valu", (op3, tmp2, val_hash_addr, self.scratch_const(val3))))
+            slots.append(("valu", (op2, val_hash_addr, tmp1, tmp2)))
 
         return slots
 
@@ -92,9 +94,9 @@ class KernelBuilder:
         Like reference_kernel2 but building actual instructions.
         Scalar implementation using only scalar ALU and load/store.
         """
-        tmp1 = self.alloc_scratch("tmp1")
-        tmp2 = self.alloc_scratch("tmp2")
-        tmp3 = self.alloc_scratch("tmp3")
+        tmp1 = self.alloc_scratch("tmp1", length=VLEN)
+        tmp2 = self.alloc_scratch("tmp2", length=VLEN)
+        tmp3 = self.alloc_scratch("tmp3", length=VLEN)
         # Scratch space addresses
         init_vars = [
             "rounds",
@@ -115,58 +117,61 @@ class KernelBuilder:
         one_const = self.scratch_const(1)
         two_const = self.scratch_const(2)
 
+        vlen_const = self.scratch_const(VLEN)
+
         # Pause instructions are matched up with yield statements in the reference
         # kernel to let you debug at intermediate steps. The testing harness in this
         # file requires these match up to the reference kernel's yields, but the
         # submission harness ignores them.
         self.add("flow", ("pause",))
-        # Any debug engine instruction is ignored by the submission simulator
-        self.add("debug", ("comment", "Starting loop"))
 
         body = []  # array of slots
 
         # Scalar scratch registers
-        tmp_idx = self.alloc_scratch("tmp_idx")
-        tmp_val = self.alloc_scratch("tmp_val")
-        tmp_node_val = self.alloc_scratch("tmp_node_val")
-        tmp_addr = self.alloc_scratch("tmp_addr")
+        tmp_idx = self.alloc_scratch("tmp_idx", length=VLEN)
+        tmp_val = self.alloc_scratch("tmp_val", length=VLEN)
+        tmp_node_val = self.alloc_scratch("tmp_node_val", length=VLEN)
+
+        vec_forest_values_p = self.alloc_scratch("vec_forest_values_p", length=VLEN)
+        self.add("valu", ("vbroadcast", vec_forest_values_p, self.scratch["forest_values_p"]))
+
+        vec_n_nodes = self.alloc_scratch("vec_n_nodes", length=VLEN)
+        self.add("valu", ("vbroadcast", vec_n_nodes, self.scratch["n_nodes"]))
+        simd_batch_size = batch_size // VLEN
 
         for round in range(rounds):
-            for i in range(batch_size):
-                i_const = self.scratch_const(i)
+            for i in range(simd_batch_size):
+                batch_i = self.scratch_const(i * VLEN)
                 # idx = mem[inp_indices_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("load", tmp_idx, tmp_addr)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "idx"))))
+                body.append(("alu", ("+", tmp_idx, self.scratch["inp_indices_p"], batch_i)))
+                body.append(("load", ("vload", tmp_idx, tmp_idx)))
                 # val = mem[inp_values_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("load", tmp_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_val, (round, i, "val"))))
+                body.append(("alu", ("+", tmp_val, self.scratch["inp_values_p"], batch_i)))
+                body.append(("load", ("vload", tmp_val, tmp_val)))
                 # node_val = mem[forest_values_p + idx]
-                body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
-                body.append(("load", ("load", tmp_node_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_node_val, (round, i, "node_val"))))
+                body.append(
+                    ("valu", ("+", tmp_node_val, vec_forest_values_p, tmp_idx))
+                )
+                for i in range(VLEN):
+                    body.append(("load", ("load", tmp_node_val + i, tmp_node_val + i)))
                 # val = myhash(val ^ node_val)
-                body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
-                body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i))
-                body.append(("debug", ("compare", tmp_val, (round, i, "hashed_val"))))
+                body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
+                body.extend(self.build_hash(tmp_val, tmp1, tmp2))
                 # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                body.append(("alu", ("%", tmp1, tmp_val, two_const)))
-                body.append(("alu", ("==", tmp1, tmp1, zero_const)))
-                body.append(("flow", ("select", tmp3, tmp1, one_const, two_const)))
-                body.append(("alu", ("*", tmp_idx, tmp_idx, two_const)))
-                body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "next_idx"))))
+                body.append(("valu", ("%", tmp1, tmp_val, two_const)))
+                body.append(("valu", ("==", tmp1, tmp1, zero_const)))
+                body.append(("flow", ("vselect", tmp2, tmp1, one_const, two_const)))
+                body.append(("valu", ("*", tmp_idx, tmp_idx, two_const)))
+                body.append(("valu", ("+", tmp_idx, tmp_idx, tmp2)))
                 # idx = 0 if idx >= n_nodes else idx
-                body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "wrapped_idx"))))
+                body.append(("valu", ("<", tmp1, tmp_idx, vec_n_nodes)))
+                body.append(("flow", ("vselect", tmp_idx, tmp1, tmp_idx, zero_const)))
                 # mem[inp_indices_p + i] = idx
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_idx)))
+                body.append(("alu", ("+", tmp1, self.scratch["inp_values_p"], batch_i)))
+                body.append(("store", ("vstore", tmp1, tmp_val)))
                 # mem[inp_values_p + i] = val
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_val)))
+                body.append(("alu", ("+", tmp1, self.scratch["inp_indices_p"], batch_i)))
+                body.append(("store", ("vstore", tmp1, tmp_idx)))
 
         body_instrs = self.build(body)
         self.instrs.extend(body_instrs)
