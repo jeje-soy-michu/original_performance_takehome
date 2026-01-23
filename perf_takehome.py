@@ -139,15 +139,15 @@ class KernelBuilder:
         self.add("valu", ("vbroadcast", vec_n_nodes, self.scratch["n_nodes"]))
         simd_batch_size = batch_size // VLEN
 
-        for round in range(rounds):
-            for i in range(simd_batch_size):
-                batch_i = self.scratch_const(i * VLEN)
-                # idx = mem[inp_indices_p + i]
-                body.append(("alu", ("+", tmp_idx, self.scratch["inp_indices_p"], batch_i)))
-                body.append(("load", ("vload", tmp_idx, tmp_idx)))
-                # val = mem[inp_values_p + i]
-                body.append(("alu", ("+", tmp_val, self.scratch["inp_values_p"], batch_i)))
-                body.append(("load", ("vload", tmp_val, tmp_val)))
+        for i in range(simd_batch_size):
+            batch_i = self.scratch_const(i * VLEN)
+            # idx = mem[inp_indices_p + i]
+            body.append(("alu", ("+", tmp_idx, self.scratch["inp_indices_p"], batch_i)))
+            body.append(("load", ("vload", tmp_idx, tmp_idx)))
+            # val = mem[inp_values_p + i]
+            body.append(("alu", ("+", tmp_val, self.scratch["inp_values_p"], batch_i)))
+            body.append(("load", ("vload", tmp_val, tmp_val)))
+            for round in range(rounds):
                 # node_val = mem[forest_values_p + idx]
                 body.append(
                     ("valu", ("+", tmp_node_val, vec_forest_values_p, tmp_idx))
@@ -166,12 +166,12 @@ class KernelBuilder:
                 # idx = 0 if idx >= n_nodes else idx
                 body.append(("valu", ("<", tmp1, tmp_idx, vec_n_nodes)))
                 body.append(("flow", ("vselect", tmp_idx, tmp1, tmp_idx, zero_const)))
-                # mem[inp_indices_p + i] = idx
-                body.append(("alu", ("+", tmp1, self.scratch["inp_values_p"], batch_i)))
-                body.append(("store", ("vstore", tmp1, tmp_val)))
-                # mem[inp_values_p + i] = val
-                body.append(("alu", ("+", tmp1, self.scratch["inp_indices_p"], batch_i)))
-                body.append(("store", ("vstore", tmp1, tmp_idx)))
+            # mem[inp_indices_p + i] = idx
+            body.append(("alu", ("+", tmp1, self.scratch["inp_values_p"], batch_i)))
+            body.append(("store", ("vstore", tmp1, tmp_val)))
+            # mem[inp_values_p + i] = val
+            body.append(("alu", ("+", tmp1, self.scratch["inp_indices_p"], batch_i)))
+            body.append(("store", ("vstore", tmp1, tmp_idx)))
 
         body_instrs = self.build(body)
         self.instrs.extend(body_instrs)
