@@ -20,6 +20,7 @@ from collections import defaultdict
 import random
 import unittest
 
+from compiler import Compiler
 from problem import (
     Engine,
     DebugInfo,
@@ -39,6 +40,7 @@ from problem import (
 
 class KernelBuilder:
     def __init__(self):
+        self.ops = []
         self.instrs = []
         self.scratch = {}
         self.scratch_debug = {}
@@ -47,16 +49,6 @@ class KernelBuilder:
 
     def debug_info(self):
         return DebugInfo(scratch_map=self.scratch_debug)
-
-    def build(self, slots: list[tuple[Engine, tuple]], vliw: bool = False):
-        # Simple slot packing that just uses one slot per instruction bundle
-        instrs = []
-        for engine, slot in slots:
-            instrs.append({engine: [slot]})
-        return instrs
-
-    def add(self, engine, slot):
-        self.instrs.append({engine: [slot]})
 
     def alloc_scratch(self, name=None, length=1):
         addr = self.scratch_ptr
@@ -70,10 +62,10 @@ class KernelBuilder:
     def scratch_const(self, val, name=None):
         if val not in self.const_map:
             addr = self.alloc_scratch(name, length=VLEN)
-            self.add("load", ("const", addr, val))
+            self.ops.append(("load", ("const", addr, val)))
             self.const_map[val] = addr
 
-            self.add("valu", ("vbroadcast", addr, addr))
+            self.ops.append(("valu", ("vbroadcast", addr, addr)))
 
         return self.const_map[val]
 
@@ -110,21 +102,14 @@ class KernelBuilder:
         for v in init_vars:
             self.alloc_scratch(v, 1)
         for i, v in enumerate(init_vars):
-            self.add("load", ("const", tmp1, i))
-            self.add("load", ("load", self.scratch[v], tmp1))
+            self.ops.append(("load", ("const", tmp1, i)))
+            self.ops.append(("load", ("load", self.scratch[v], tmp1)))
 
         zero_const = self.scratch_const(0)
         one_const = self.scratch_const(1)
         two_const = self.scratch_const(2)
 
         vlen_const = self.scratch_const(VLEN)
-
-        # Pause instructions are matched up with yield statements in the reference
-        # kernel to let you debug at intermediate steps. The testing harness in this
-        # file requires these match up to the reference kernel's yields, but the
-        # submission harness ignores them.
-        self.add("flow", ("pause",))
-
         body = []  # array of slots
 
         # Scalar scratch registers
@@ -133,13 +118,12 @@ class KernelBuilder:
         tmp_node_val = self.alloc_scratch("tmp_node_val", length=VLEN)
 
         vec_forest_values_p = self.alloc_scratch("vec_forest_values_p", length=VLEN)
-        self.add("valu", ("vbroadcast", vec_forest_values_p, self.scratch["forest_values_p"]))
+        self.ops.append(("valu", ("vbroadcast", vec_forest_values_p, self.scratch["forest_values_p"])))
 
         vec_n_nodes = self.alloc_scratch("vec_n_nodes", length=VLEN)
-        self.add("valu", ("vbroadcast", vec_n_nodes, self.scratch["n_nodes"]))
-        simd_batch_size = batch_size // VLEN
+        self.ops.append(("valu", ("vbroadcast", vec_n_nodes, self.scratch["n_nodes"])))
 
-        for i in range(simd_batch_size):
+        for i in range(batch_size // VLEN):
             batch_i = self.scratch_const(i * VLEN)
             # idx = mem[inp_indices_p + i]
             body.append(("alu", ("+", tmp_idx, self.scratch["inp_indices_p"], batch_i)))
@@ -173,10 +157,11 @@ class KernelBuilder:
             body.append(("alu", ("+", tmp1, self.scratch["inp_indices_p"], batch_i)))
             body.append(("store", ("vstore", tmp1, tmp_idx)))
 
-        body_instrs = self.build(body)
-        self.instrs.extend(body_instrs)
+        self.ops.extend(body)
+        self.instrs = Compiler.compile(self.ops)
         # Required to match with the yield in reference_kernel2
-        self.instrs.append({"flow": [("pause",)]})
+        self.instrs[0]["flow"] = [("pause",)]
+        self.instrs[-1]["flow"] = [("pause",)]
 
 BASELINE = 147734
 

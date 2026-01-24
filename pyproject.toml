@@ -20,4 +20,4 @@ python = "python3.10"
 dependencies = ["pytest"]
 
 [tool.hatch.envs.test.scripts]
-run = "python tests/submission_tests.py"
+run = "pytest tests -v && python tests/submission_tests.py"
