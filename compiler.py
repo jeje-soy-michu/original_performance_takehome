@@ -1,33 +1,82 @@
 from collections import defaultdict
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Iterator
 from problem import SLOT_LIMITS, VLEN, Engine, Instruction
 
 
+@dataclass(frozen=True, slots=True)
+class AddressRange:
+    """Represents a contiguous range of memory addresses.
+
+    CRITICAL: All vector operations (VLEN=8) require operands in contiguous
+    scratch memory. This class enforces that invariant by representing ranges
+    as (start, length) rather than arbitrary address lists.
+
+    Attributes:
+        start: The first address in the range (inclusive)
+        length: Number of contiguous addresses (must be positive)
+    """
+
+    start: int
+    length: int = 1
+
+    def __post_init__(self) -> None:
+        if self.length <= 0:
+            raise ValueError(f"length must be positive, got {self.length}")
+
+    def __iter__(self) -> Iterator[int]:
+        """Iterate over all addresses in the range."""
+        return iter(range(self.start, self.start + self.length))
+
+    def __contains__(self, addr: int) -> bool:
+        """Check if an address is within this range."""
+        return self.start <= addr < self.start + self.length
+
+    def __len__(self) -> int:
+        """Return the number of addresses in the range."""
+        return self.length
+
+    @property
+    def end(self) -> int:
+        """Return the exclusive end address."""
+        return self.start + self.length
+
+    def overlaps(self, other: "AddressRange") -> bool:
+        """Check if this range overlaps with another."""
+        return self.start < other.end and other.start < self.end
+
+    @classmethod
+    def single(cls, addr: int) -> "AddressRange":
+        """Create a range for a single (scalar) address."""
+        return cls(start=addr, length=1)
+
+    @classmethod
+    def vector(cls, base: int, vlen: int = VLEN) -> "AddressRange":
+        """Create a range for a vector (VLEN addresses by default)."""
+        return cls(start=base, length=vlen)
+
+
+@dataclass(slots=True)
 class Node:
     engine: Engine
+    args: tuple[Any, ...]
 
-    read_address: list[int]
-    write_address: list[int]
+    read_addresses: list[AddressRange] = field(default_factory=list)
+    write_addresses: list[AddressRange] = field(default_factory=list)
 
-    raw_deps: list["Node"]
-    war_deps: list["Node"]
-    waw_deps: list["Node"]
+    raw_deps: list["Node"] = field(default_factory=list)
+    war_deps: list["Node"] = field(default_factory=list)
+    waw_deps: list["Node"] = field(default_factory=list)
 
     scheduled_index: int | None = None
 
-    def __init__(self, engine: Engine, args: Any):
-        self.engine = engine
-        self.args = args
-
-        self.read_address = []
-        self.write_address = []
-
-        # Initialize dependency lists
-        self.raw_deps = []
-        self.war_deps = []
-        self.waw_deps = []
-
+    def __post_init__(self) -> None:
         self.parse_addresses()
+
+    def __repr__(self) -> str:
+        deps = len(self.raw_deps) + len(self.war_deps) + len(self.waw_deps)
+        op = self.args[0] if self.args else "?"
+        return f"Node({self.engine}, {op}, deps={deps}, idx={self.scheduled_index})"
 
     def has_side_effect(self) -> bool:
         """Check if this instruction has observable side effects (store or control flow)."""
@@ -49,79 +98,79 @@ class Node:
     def parse_addresses(self):
         args = self.args
         if self.engine == "alu":
-            self.read_address = [args[2], args[3]]
-            self.write_address = [args[1]]
+            self.read_addresses = [AddressRange.single(args[2]), AddressRange.single(args[3])]
+            self.write_addresses = [AddressRange.single(args[1])]
         elif self.engine == "valu":
             if args[0] == "vbroadcast":
-                self.read_address = [args[2]]
-                self.write_address = [args[1] + i for i in range(VLEN)]
+                self.read_addresses = [AddressRange.single(args[2])]
+                self.write_addresses = [AddressRange.vector(args[1])]
             elif args[0] == "multiply_add":
                 # multiply_add has 4 operands: dest, a, b, c
-                for i in range(VLEN):
-                    self.read_address.append(args[2] + i)
-                    self.read_address.append(args[3] + i)
-                    self.read_address.append(args[4] + i)
-                    self.write_address.append(args[1] + i)
+                self.read_addresses = [
+                    AddressRange.vector(args[2]),
+                    AddressRange.vector(args[3]),
+                    AddressRange.vector(args[4]),
+                ]
+                self.write_addresses = [AddressRange.vector(args[1])]
             else:
-                for i in range(VLEN):
-                    for arg in args[2:]:
-                        self.read_address.append(arg + i)
-                    self.write_address.append(args[1] + i)
+                # Standard valu ops: read from args[2:], write to args[1]
+                self.read_addresses = [AddressRange.vector(arg) for arg in args[2:]]
+                self.write_addresses = [AddressRange.vector(args[1])]
         elif self.engine == "load":
             match args:
                 case ("load", dest, addr):
-                    self.write_address = [dest]
-                    self.read_address = [addr]
+                    self.write_addresses = [AddressRange.single(dest)]
+                    self.read_addresses = [AddressRange.single(addr)]
                 case ("load_offset", dest, addr, offset):
-                    self.write_address = [dest + offset]
-                    self.read_address = [addr + offset]
+                    self.write_addresses = [AddressRange.single(dest + offset)]
+                    self.read_addresses = [AddressRange.single(addr + offset)]
                 case ("vload", dest, addr):
-                    self.read_address = [addr]  # addr is scalar base address
-                    self.write_address = [dest + vi for vi in range(VLEN)]
+                    self.read_addresses = [AddressRange.single(addr)]  # addr is scalar base address
+                    self.write_addresses = [AddressRange.vector(dest)]
                 case ("const", dest, _):
-                    self.write_address += [dest]
+                    self.write_addresses = [AddressRange.single(dest)]
                 case _:
                     raise NotImplementedError(f"Unknown load op {args}")
         elif self.engine == "store":
             match args:
                 case ("store", addr, src):
-                    self.read_address = [addr, src]
+                    self.read_addresses = [AddressRange.single(addr), AddressRange.single(src)]
                 case ("vstore", addr, src):
-                    self.read_address = [addr] + [src + vi for vi in range(VLEN)]
+                    self.read_addresses = [AddressRange.single(addr), AddressRange.vector(src)]
                 case _:
                     raise NotImplementedError(f"Unknown store op {args}")
         elif self.engine == "flow":
             match args:
                 case ("select", dest, cond, a, b):
-                    self.read_address = [cond, a, b]
-                    self.write_address = [dest]
+                    self.read_addresses = [AddressRange.single(cond), AddressRange.single(a), AddressRange.single(b)]
+                    self.write_addresses = [AddressRange.single(dest)]
                 case ("vselect", dest, cond, a, b):
-                    for vi in range(VLEN):
-                        self.read_address += [cond + vi, a + vi, b + vi]
-                        self.write_address += [dest + vi]
+                    self.read_addresses = [AddressRange.vector(cond), AddressRange.vector(a), AddressRange.vector(b)]
+                    self.write_addresses = [AddressRange.vector(dest)]
                 case ("halt",):
-                    raise NotImplementedError(f"We do not support halt")
+                    raise NotImplementedError("We do not support halt")
                 case ("pause",):
-                    raise NotImplementedError(f"We do not support pause")
+                    raise NotImplementedError("We do not support pause")
                 case ("trace_write", val):
-                    self.read_address = [val]
+                    self.read_addresses = [AddressRange.single(val)]
                 case ("add_imm", dest, a, imm):
-                    self.read_address = [a]
-                    self.write_address = [dest]
+                    self.read_addresses = [AddressRange.single(a)]
+                    self.write_addresses = [AddressRange.single(dest)]
                 case ("cond_jump", cond, addr):
-                    raise NotImplementedError(f"We do not support jump")
+                    raise NotImplementedError("We do not support jump")
                 case ("cond_jump_rel", cond, offset):
-                    raise NotImplementedError(f"We do not support jump")
+                    raise NotImplementedError("We do not support jump")
                 case ("jump", addr):
-                    raise NotImplementedError(f"We do not support jump")
+                    raise NotImplementedError("We do not support jump")
                 case ("jump_indirect", addr):
-                    raise NotImplementedError(f"We do not support jump")
+                    raise NotImplementedError("We do not support jump")
                 case ("coreid", dest):
-                    self.write_address = [dest]
+                    self.write_addresses = [AddressRange.single(dest)]
                 case _:
                     raise NotImplementedError(f"Unknown flow op {args}")
         else:
             raise NotImplementedError(f"Unknown engine {self.engine}")
+
 
 class Compiler:
     @staticmethod
@@ -161,16 +210,22 @@ class Compiler:
             node = nodes[i]
 
             # Check if this instruction writes to any live address
-            writes_to_live = any(addr in live_addresses for addr in node.write_address)
+            writes_to_live = any(
+                addr in live_addresses
+                for addr_range in node.write_addresses
+                for addr in addr_range
+            )
 
             if node.has_side_effect() or writes_to_live:
                 is_live[i] = True
                 # A write kills liveness for that address (earlier writes are dead)
-                for addr in node.write_address:
-                    live_addresses.discard(addr)
+                for addr_range in node.write_addresses:
+                    for addr in addr_range:
+                        live_addresses.discard(addr)
                 # Mark all addresses this instruction reads as live
-                for addr in node.read_address:
-                    live_addresses.add(addr)
+                for addr_range in node.read_addresses:
+                    for addr in addr_range:
+                        live_addresses.add(addr)
 
         # Filter to only live nodes
         return [node for i, node in enumerate(nodes) if is_live[i]]
@@ -182,28 +237,32 @@ class Compiler:
         address_2_last_write_instructions: dict[int, list[Node]] = defaultdict(list)
 
         for node in nodes:
-            for address in node.read_address:
-                # RAW
-                for last_write_instruction in address_2_last_write_instructions.get(address, []):
-                    node.raw_deps.append(last_write_instruction)
+            for addr_range in node.read_addresses:
+                for address in addr_range:
+                    # RAW
+                    for last_write_instruction in address_2_last_write_instructions.get(address, []):
+                        node.raw_deps.append(last_write_instruction)
 
-            for address in node.write_address:
-                # WAR
-                for last_read_instruction in address_2_last_read_instructions.get(address, []):
-                    node.war_deps.append(last_read_instruction)
+            for addr_range in node.write_addresses:
+                for address in addr_range:
+                    # WAR
+                    for last_read_instruction in address_2_last_read_instructions.get(address, []):
+                        node.war_deps.append(last_read_instruction)
 
-                # WAW
-                for last_write_instruction in address_2_last_write_instructions.get(address, []):
-                    node.waw_deps.append(last_write_instruction)
+                    # WAW
+                    for last_write_instruction in address_2_last_write_instructions.get(address, []):
+                        node.waw_deps.append(last_write_instruction)
 
             # Update the read instructions after data hazards to avoid conflicts
-            for address in node.read_address:
-                address_2_last_read_instructions[address].append(node)
+            for addr_range in node.read_addresses:
+                for address in addr_range:
+                    address_2_last_read_instructions[address].append(node)
 
             # Reset dependency instructions
-            for address in node.write_address:
-                address_2_last_read_instructions[address] = []
-                address_2_last_write_instructions[address] = [node]
+            for addr_range in node.write_addresses:
+                for address in addr_range:
+                    address_2_last_read_instructions[address] = []
+                    address_2_last_write_instructions[address] = [node]
 
     @staticmethod
     def pack_instructions(nodes: list[Node]) -> list[Instruction]:
