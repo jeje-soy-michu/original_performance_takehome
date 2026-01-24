@@ -142,14 +142,19 @@ class KernelBuilder:
                 body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
                 body.extend(self.build_hash(tmp_val, tmp1, tmp2))
                 # idx = 2*idx + (1 if val % 2 == 0 else 2)
+                # Note: Compiler will drop this if the instruction below is present
                 body.append(("valu", ("%", tmp1, tmp_val, two_const)))
                 body.append(("valu", ("==", tmp1, tmp1, zero_const)))
                 body.append(("flow", ("vselect", tmp2, tmp1, one_const, two_const)))
                 body.append(("valu", ("*", tmp_idx, tmp_idx, two_const)))
                 body.append(("valu", ("+", tmp_idx, tmp_idx, tmp2)))
-                # idx = 0 if idx >= n_nodes else idx
-                body.append(("valu", ("<", tmp1, tmp_idx, vec_n_nodes)))
-                body.append(("flow", ("vselect", tmp_idx, tmp1, tmp_idx, zero_const)))
+
+                # Optimization: we know at compile time when wrapping happens!
+                # At round R, we're at level (R % (forest_height + 1))
+                # Wrapping only happens when we're at leaves (level == forest_height)
+                if round % (forest_height + 1) == forest_height:
+                    # idx = 0 if idx >= n_nodes else idx
+                    body.append(("valu", ("+", tmp_idx, zero_const, zero_const)))
             # mem[inp_indices_p + i] = idx
             body.append(("alu", ("+", tmp1, self.scratch["inp_values_p"], batch_i)))
             body.append(("store", ("vstore", tmp1, tmp_val)))
