@@ -86,6 +86,9 @@ class KernelBuilder:
         Like reference_kernel2 but building actual instructions.
         Scalar implementation using only scalar ALU and load/store.
         """
+        zero_const = self.scratch_const(0)
+        one_const = self.scratch_const(1)
+        two_const = self.scratch_const(2)
         tmp1 = self.alloc_scratch("tmp1", length=VLEN)
         tmp2 = self.alloc_scratch("tmp2", length=VLEN)
         tmp3 = self.alloc_scratch("tmp3", length=VLEN)
@@ -101,13 +104,7 @@ class KernelBuilder:
         ]
         for v in init_vars:
             self.alloc_scratch(v, 1)
-        for i, v in enumerate(init_vars):
-            self.ops.append(("load", ("const", tmp1, i)))
-            self.ops.append(("load", ("load", self.scratch[v], tmp1)))
-
-        zero_const = self.scratch_const(0)
-        one_const = self.scratch_const(1)
-        two_const = self.scratch_const(2)
+        self.ops.append(("load", ("vload", self.scratch["rounds"], zero_const)))
 
         vlen_const = self.scratch_const(VLEN)
         body = []  # array of slots
