@@ -29,6 +29,23 @@ class Node:
 
         self.parse_addresses()
 
+    def has_side_effect(self) -> bool:
+        """Check if this instruction has observable side effects (store or control flow)."""
+        if self.engine == "store":
+            return True
+        if self.engine == "flow":
+            # trace_write has side effects, select/vselect/coreid don't
+            match self.args:
+                case ("trace_write", _):
+                    return True
+                case ("select", _, _, _, _) | ("vselect", _, _, _, _) | ("coreid", _) | ("add_imm", _, _, _):
+                    return False
+                case _:
+                    # Other flow ops (jumps, halt, pause) have side effects
+                    # but they're not supported by the compiler anyway
+                    return True
+        return False
+
     def parse_addresses(self):
         args = self.args
         if self.engine == "alu":
@@ -37,24 +54,30 @@ class Node:
         elif self.engine == "valu":
             if args[0] == "vbroadcast":
                 self.read_address = [args[2]]
+                self.write_address = [args[1] + i for i in range(VLEN)]
+            elif args[0] == "multiply_add":
+                # multiply_add has 4 operands: dest, a, b, c
                 for i in range(VLEN):
-                    self.write_address = [args[1] + i]
+                    self.read_address.append(args[2] + i)
+                    self.read_address.append(args[3] + i)
+                    self.read_address.append(args[4] + i)
+                    self.write_address.append(args[1] + i)
             else:
                 for i in range(VLEN):
-                    self.read_address += map(lambda x: x+i, args[2:])
-                    self.write_address += [args[1] + i]
+                    for arg in args[2:]:
+                        self.read_address.append(arg + i)
+                    self.write_address.append(args[1] + i)
         elif self.engine == "load":
             match args:
                 case ("load", dest, addr):
                     self.write_address = [dest]
                     self.read_address = [addr]
                 case ("load_offset", dest, addr, offset):
-                    self.write_address = [dest]
+                    self.write_address = [dest + offset]
                     self.read_address = [addr + offset]
                 case ("vload", dest, addr):
-                    for vi in range(VLEN):
-                        self.write_address += [dest + vi]
-                        self.read_address += [addr + vi]
+                    self.read_address = [addr]  # addr is scalar base address
+                    self.write_address = [dest + vi for vi in range(VLEN)]
                 case ("const", dest, _):
                     self.write_address += [dest]
                 case _:
@@ -64,8 +87,7 @@ class Node:
                 case ("store", addr, src):
                     self.read_address = [addr, src]
                 case ("vstore", addr, src):
-                    for vi in range(VLEN):
-                        self.read_address += [addr + vi, src + vi]
+                    self.read_address = [addr] + [src + vi for vi in range(VLEN)]
                 case _:
                     raise NotImplementedError(f"Unknown store op {args}")
         elif self.engine == "flow":
@@ -83,6 +105,9 @@ class Node:
                     raise NotImplementedError(f"We do not support pause")
                 case ("trace_write", val):
                     self.read_address = [val]
+                case ("add_imm", dest, a, imm):
+                    self.read_address = [a]
+                    self.write_address = [dest]
                 case ("cond_jump", cond, addr):
                     raise NotImplementedError(f"We do not support jump")
                 case ("cond_jump_rel", cond, offset):
@@ -101,19 +126,62 @@ class Node:
 class Compiler:
     @staticmethod
     def compile(input_instructions: list[tuple[Engine, tuple[Any]]]) -> list[Instruction]:
-        nodes = Compiler.parse_nodes(input_instructions)
-
+        # Create nodes without dependencies first
+        nodes = [Node(engine, args) for engine, args in input_instructions]
+        # Eliminate dead code
+        nodes = Compiler.eliminate_dead_code(nodes)
+        # Build dependencies on live nodes only
+        Compiler.build_dependencies(nodes)
         return Compiler.pack_instructions(nodes)
 
     @staticmethod
-    def parse_nodes(input_instructions: list[tuple[Engine, tuple[Any]]]) -> list[Node]:
-        nodes: list[Node] = []
+    def eliminate_dead_code(nodes: list[Node]) -> list[Node]:
+        """
+        Eliminate dead code using backward liveness analysis.
 
+        An instruction is dead if:
+        1. It writes to addresses that are never read by any subsequent live instruction
+        2. It has no side effects (not a store or control flow operation)
+
+        Algorithm:
+        1. Start from the end, mark all side-effect instructions as live
+        2. Work backwards: if an instruction is live, mark all addresses it reads as live
+        3. A write to an address "kills" its liveness for earlier instructions
+        4. An instruction is live if it has side effects OR writes to a live address
+        """
+        if not nodes:
+            return nodes
+
+        n = len(nodes)
+        is_live = [False] * n
+        live_addresses: set[int] = set()
+
+        # Backward pass: determine liveness
+        for i in range(n - 1, -1, -1):
+            node = nodes[i]
+
+            # Check if this instruction writes to any live address
+            writes_to_live = any(addr in live_addresses for addr in node.write_address)
+
+            if node.has_side_effect() or writes_to_live:
+                is_live[i] = True
+                # A write kills liveness for that address (earlier writes are dead)
+                for addr in node.write_address:
+                    live_addresses.discard(addr)
+                # Mark all addresses this instruction reads as live
+                for addr in node.read_address:
+                    live_addresses.add(addr)
+
+        # Filter to only live nodes
+        return [node for i, node in enumerate(nodes) if is_live[i]]
+
+    @staticmethod
+    def build_dependencies(nodes: list[Node]) -> None:
+        """Build RAW, WAR, WAW dependencies between nodes."""
         address_2_last_read_instructions: dict[int, list[Node]] = defaultdict(list)
         address_2_last_write_instructions: dict[int, list[Node]] = defaultdict(list)
-        for engine, args in input_instructions:
-            node = Node(engine, args)
 
+        for node in nodes:
             for address in node.read_address:
                 # RAW
                 for last_write_instruction in address_2_last_write_instructions.get(address, []):
@@ -132,13 +200,10 @@ class Compiler:
             for address in node.read_address:
                 address_2_last_read_instructions[address].append(node)
 
-            # Reset depencency instructions
+            # Reset dependency instructions
             for address in node.write_address:
                 address_2_last_read_instructions[address] = []
                 address_2_last_write_instructions[address] = [node]
-
-            nodes.append(node)
-        return nodes
 
     @staticmethod
     def pack_instructions(nodes: list[Node]) -> list[Instruction]:
