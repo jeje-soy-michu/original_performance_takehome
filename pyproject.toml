@@ -17,7 +17,7 @@ packages = ["."]
 python = "python3.10"
 
 [tool.hatch.envs.test]
-dependencies = ["pytest"]
+dependencies = ["pytest", "hypothesis"]
 
 [tool.hatch.envs.test.scripts]
 run = "pytest tests -v && python tests/submission_tests.py"

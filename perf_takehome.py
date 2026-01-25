@@ -20,7 +20,7 @@ from collections import defaultdict
 import random
 import unittest
 
-from compiler import Compiler
+from compiler import IRCompiler
 from problem import (
     Engine,
     DebugInfo,
@@ -160,7 +160,7 @@ class KernelBuilder:
             body.append(("store", ("vstore", tmp1, tmp_idx)))
 
         self.ops.extend(body)
-        self.instrs = Compiler.compile(self.ops)
+        self.instrs = IRCompiler.compile(self.ops)
         # Required to match with the yield in reference_kernel2
         self.instrs[0]["flow"] = [("pause",)]
         self.instrs[-1]["flow"] = [("pause",)]
