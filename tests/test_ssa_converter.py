@@ -1,8 +1,7 @@
 """Unit tests for SSA Converter."""
 
 import unittest
-from ssa_converter import SSAConverter
-from compiler_types import VReg, IRNode
+from compiler import SSAConverter, VReg, IRNode
 from problem import VLEN
 
 
@@ -26,11 +25,10 @@ class TestSSAConverterBasic(unittest.TestCase):
         self.assertEqual(v2.id, 2)
 
     def test_new_vreg_with_attributes(self):
-        """Test _new_vreg preserves attributes."""
+        """Test _new_vreg preserves is_vector attribute."""
         converter = SSAConverter()
-        v = converter._new_vreg(is_vector=True, physical_base=100)
+        v = converter._new_vreg(is_vector=True)
         self.assertTrue(v.is_vector)
-        self.assertEqual(v.physical_base, 100)
 
 
 class TestSSAConverterScalarWriteRead(unittest.TestCase):
@@ -86,14 +84,12 @@ class TestSSAConverterScalarWriteRead(unittest.TestCase):
 
         # const to addr 10 creates v2
         self.assertEqual(ir_nodes[2].dest.id, 2)
-        self.assertEqual(ir_nodes[2].dest.physical_base, 10)
 
         # const to addr 100 creates v3
         self.assertEqual(ir_nodes[3].dest.id, 3)
 
         # ALU to addr 10 creates v4 (new VReg, SSA rename)
         self.assertEqual(ir_nodes[4].dest.id, 4)
-        self.assertEqual(ir_nodes[4].dest.physical_base, 10)
 
         # Store reads v4 (the latest value at addr 10)
         self.assertIn(ir_nodes[4].dest, ir_nodes[5].uses)
@@ -107,10 +103,10 @@ class TestSSAConverterVectorWriteRead(unittest.TestCase):
         converter = SSAConverter()
         # Initialize vector addresses
         for i in range(VLEN):
-            converter._record_scalar_write(i, converter._new_vreg(physical_base=i))
-            converter._record_scalar_write(8 + i, converter._new_vreg(physical_base=8 + i))
+            converter._record_scalar_write(i, converter._new_vreg())
+            converter._record_scalar_write(8 + i, converter._new_vreg())
         # Initialize store address
-        converter._record_scalar_write(100, converter._new_vreg(physical_base=100))
+        converter._record_scalar_write(100, converter._new_vreg())
 
         instructions = [
             ("valu", ("+", 20, 0, 8)),  # Vector add
@@ -122,7 +118,6 @@ class TestSSAConverterVectorWriteRead(unittest.TestCase):
 
         # VALU creates vector VReg
         self.assertTrue(ir_nodes[0].dest.is_vector)
-        self.assertEqual(ir_nodes[0].dest.physical_base, 20)
 
         # vstore reads the vector
         self.assertIn(ir_nodes[0].dest, ir_nodes[1].uses)
@@ -131,7 +126,7 @@ class TestSSAConverterVectorWriteRead(unittest.TestCase):
         """Test vbroadcast: scalar read, vector write."""
         converter = SSAConverter()
         # Initialize scalar source
-        converter._record_scalar_write(5, converter._new_vreg(physical_base=5))
+        converter._record_scalar_write(5, converter._new_vreg())
 
         instructions = [
             ("valu", ("vbroadcast", 10, 5)),
@@ -143,7 +138,6 @@ class TestSSAConverterVectorWriteRead(unittest.TestCase):
 
         # Dest is vector
         self.assertTrue(node.dest.is_vector)
-        self.assertEqual(node.dest.physical_base, 10)
 
         # Uses scalar source
         self.assertEqual(len(node.uses), 1)
@@ -157,7 +151,7 @@ class TestSSAConverterVloadScalarReads(unittest.TestCase):
         """Test vload followed by scalar reads of individual elements."""
         converter = SSAConverter()
         # Initialize address register
-        converter._record_scalar_write(5, converter._new_vreg(physical_base=5))
+        converter._record_scalar_write(5, converter._new_vreg())
 
         instructions = [
             ("load", ("vload", 20, 5)),  # Writes to 20-27
@@ -170,7 +164,6 @@ class TestSSAConverterVloadScalarReads(unittest.TestCase):
         # vload creates vector VReg
         vload_vreg = ir_nodes[0].dest
         self.assertTrue(vload_vreg.is_vector)
-        self.assertEqual(vload_vreg.physical_base, 20)
 
         # ALU at addr 22 should read from vload_vreg (element 2)
         self.assertIn(vload_vreg, ir_nodes[2].uses)
@@ -222,10 +215,10 @@ class TestSSAConverterPartialVectorOverwrite(unittest.TestCase):
 
         # Initialize source vectors
         for i in range(VLEN):
-            converter._record_scalar_write(i, converter._new_vreg(physical_base=i))
-            converter._record_scalar_write(8 + i, converter._new_vreg(physical_base=8 + i))
+            converter._record_scalar_write(i, converter._new_vreg())
+            converter._record_scalar_write(8 + i, converter._new_vreg())
         # Initialize store address
-        converter._record_scalar_write(100, converter._new_vreg(physical_base=100))
+        converter._record_scalar_write(100, converter._new_vreg())
 
         instructions = [
             ("valu", ("+", 60, 0, 8)),   # Write to 60-67
@@ -243,7 +236,6 @@ class TestSSAConverterPartialVectorOverwrite(unittest.TestCase):
         # ALU creates scalar VReg for addr 63
         alu_vreg = ir_nodes[3].dest
         self.assertFalse(alu_vreg.is_vector)
-        self.assertEqual(alu_vreg.physical_base, 63)
 
         # vstore should read from BOTH valu_vreg (elements 0-2, 4-7) and alu_vreg (element 3)
         vstore_node = ir_nodes[4]
@@ -258,9 +250,9 @@ class TestSSAConverterFlowInstructions(unittest.TestCase):
         """Test scalar select conversion."""
         converter = SSAConverter()
         # Initialize condition and operands
-        converter._record_scalar_write(10, converter._new_vreg(physical_base=10))
-        converter._record_scalar_write(20, converter._new_vreg(physical_base=20))
-        converter._record_scalar_write(30, converter._new_vreg(physical_base=30))
+        converter._record_scalar_write(10, converter._new_vreg())
+        converter._record_scalar_write(20, converter._new_vreg())
+        converter._record_scalar_write(30, converter._new_vreg())
 
         instructions = [
             ("flow", ("select", 40, 10, 20, 30)),
@@ -278,7 +270,7 @@ class TestSSAConverterFlowInstructions(unittest.TestCase):
         # Initialize vector operands
         for base in [10, 20, 30]:
             for i in range(VLEN):
-                converter._record_scalar_write(base + i, converter._new_vreg(physical_base=base + i))
+                converter._record_scalar_write(base + i, converter._new_vreg())
 
         instructions = [
             ("flow", ("vselect", 40, 10, 20, 30)),
@@ -294,7 +286,7 @@ class TestSSAConverterFlowInstructions(unittest.TestCase):
     def test_add_imm(self):
         """Test add_imm conversion."""
         converter = SSAConverter()
-        converter._record_scalar_write(5, converter._new_vreg(physical_base=5))
+        converter._record_scalar_write(5, converter._new_vreg())
 
         instructions = [
             ("flow", ("add_imm", 10, 5, 42)),
@@ -309,7 +301,7 @@ class TestSSAConverterFlowInstructions(unittest.TestCase):
     def test_trace_write(self):
         """Test trace_write conversion."""
         converter = SSAConverter()
-        converter._record_scalar_write(10, converter._new_vreg(physical_base=10))
+        converter._record_scalar_write(10, converter._new_vreg())
 
         instructions = [
             ("flow", ("trace_write", 10)),
@@ -360,7 +352,7 @@ class TestSSAConverterLoadInstructions(unittest.TestCase):
     def test_load(self):
         """Test scalar load conversion."""
         converter = SSAConverter()
-        converter._record_scalar_write(100, converter._new_vreg(physical_base=100))
+        converter._record_scalar_write(100, converter._new_vreg())
 
         instructions = [
             ("load", ("load", 10, 100)),
@@ -389,7 +381,7 @@ class TestSSAConverterLoadInstructions(unittest.TestCase):
     def test_vload(self):
         """Test vector load conversion."""
         converter = SSAConverter()
-        converter._record_scalar_write(100, converter._new_vreg(physical_base=100))
+        converter._record_scalar_write(100, converter._new_vreg())
 
         instructions = [
             ("load", ("vload", 10, 100)),
@@ -408,8 +400,8 @@ class TestSSAConverterStoreInstructions(unittest.TestCase):
     def test_store(self):
         """Test scalar store conversion."""
         converter = SSAConverter()
-        converter._record_scalar_write(100, converter._new_vreg(physical_base=100))
-        converter._record_scalar_write(10, converter._new_vreg(physical_base=10))
+        converter._record_scalar_write(100, converter._new_vreg())
+        converter._record_scalar_write(10, converter._new_vreg())
 
         instructions = [
             ("store", ("store", 100, 10)),
@@ -425,9 +417,9 @@ class TestSSAConverterStoreInstructions(unittest.TestCase):
     def test_vstore(self):
         """Test vector store conversion."""
         converter = SSAConverter()
-        converter._record_scalar_write(100, converter._new_vreg(physical_base=100))
+        converter._record_scalar_write(100, converter._new_vreg())
         for i in range(VLEN):
-            converter._record_scalar_write(10 + i, converter._new_vreg(physical_base=10 + i))
+            converter._record_scalar_write(10 + i, converter._new_vreg())
 
         instructions = [
             ("store", ("vstore", 100, 10)),
@@ -450,7 +442,7 @@ class TestSSAConverterMultiplyAdd(unittest.TestCase):
         # Initialize three vector sources
         for base in [10, 20, 30]:
             for i in range(VLEN):
-                converter._record_scalar_write(base + i, converter._new_vreg(physical_base=base + i))
+                converter._record_scalar_write(base + i, converter._new_vreg())
 
         instructions = [
             ("valu", ("multiply_add", 50, 10, 20, 30)),
@@ -460,7 +452,6 @@ class TestSSAConverterMultiplyAdd(unittest.TestCase):
         node = ir_nodes[0]
         self.assertEqual(node.op, "multiply_add")
         self.assertTrue(node.dest.is_vector)
-        self.assertEqual(node.dest.physical_base, 50)
         # Should have uses from all three vector sources
         self.assertEqual(len(node.uses), 24)  # 8 * 3
 
@@ -492,3 +483,279 @@ class TestSSAConverterErrors(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSSAConverterElementOffset(unittest.TestCase):
+    """Tests for element offset tracking when reading from vector elements."""
+
+    def test_scalar_read_from_vector_element_stores_offset(self):
+        """Test that reading a scalar from a vector element stores the offset in operand_vregs."""
+        converter = SSAConverter()
+        # Create a vector at addresses 10-17
+        vec_vreg = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(10, vec_vreg)
+        # Initialize another scalar for the second operand
+        scalar_vreg = converter._new_vreg(is_vector=False)
+        converter._record_scalar_write(100, scalar_vreg)
+
+        # ALU reads from address 13 (element 3 of the vector)
+        instructions = [
+            ("alu", ("+", 50, 13, 100)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        # operand_vregs[2] should be (vec_vreg, 3) - element 3
+        self.assertIn(2, node.operand_vregs)
+        vreg_or_tuple = node.operand_vregs[2]
+        self.assertIsInstance(vreg_or_tuple, tuple)
+        self.assertEqual(len(vreg_or_tuple), 2)
+        self.assertEqual(vreg_or_tuple[0], vec_vreg)
+        self.assertEqual(vreg_or_tuple[1], 3)  # Element offset
+
+    def test_vbroadcast_from_vector_element_stores_offset(self):
+        """Test that vbroadcast from a vector element stores the offset."""
+        converter = SSAConverter()
+        # Create a vector at addresses 20-27
+        vec_vreg = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(20, vec_vreg)
+
+        # vbroadcast reads from address 25 (element 5 of the vector)
+        instructions = [
+            ("valu", ("vbroadcast", 40, 25)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        # operand_vregs[2] should be (vec_vreg, 5) - element 5
+        self.assertIn(2, node.operand_vregs)
+        vreg_or_tuple = node.operand_vregs[2]
+        self.assertIsInstance(vreg_or_tuple, tuple)
+        self.assertEqual(vreg_or_tuple[0], vec_vreg)
+        self.assertEqual(vreg_or_tuple[1], 5)
+
+    def test_load_from_vector_element_stores_offset(self):
+        """Test that load from a vector element address stores the offset."""
+        converter = SSAConverter()
+        # Create a vector at addresses 30-37 (these contain memory addresses)
+        vec_vreg = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(30, vec_vreg)
+
+        # load reads from address 32 (element 2 of the vector)
+        instructions = [
+            ("load", ("load", 50, 32)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        # operand_vregs[2] should be (vec_vreg, 2) - element 2
+        self.assertIn(2, node.operand_vregs)
+        vreg_or_tuple = node.operand_vregs[2]
+        self.assertIsInstance(vreg_or_tuple, tuple)
+        self.assertEqual(vreg_or_tuple[0], vec_vreg)
+        self.assertEqual(vreg_or_tuple[1], 2)
+
+    def test_vload_from_vector_element_stores_offset(self):
+        """Test that vload from a vector element address stores the offset."""
+        converter = SSAConverter()
+        # Create a vector at addresses 40-47 (these contain memory addresses)
+        vec_vreg = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(40, vec_vreg)
+
+        # vload reads address from 46 (element 6 of the vector)
+        instructions = [
+            ("load", ("vload", 60, 46)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        # operand_vregs[2] should be (vec_vreg, 6) - element 6
+        self.assertIn(2, node.operand_vregs)
+        vreg_or_tuple = node.operand_vregs[2]
+        self.assertIsInstance(vreg_or_tuple, tuple)
+        self.assertEqual(vreg_or_tuple[0], vec_vreg)
+        self.assertEqual(vreg_or_tuple[1], 6)
+
+    def test_store_from_vector_elements_stores_offsets(self):
+        """Test that store from vector elements stores offsets for both operands."""
+        converter = SSAConverter()
+        # Create vectors for addr and src
+        addr_vec = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(50, addr_vec)
+        src_vec = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(60, src_vec)
+
+        # store reads addr from 53 (element 3) and src from 67 (element 7)
+        instructions = [
+            ("store", ("store", 53, 67)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        # operand_vregs[1] should be (addr_vec, 3)
+        self.assertIn(1, node.operand_vregs)
+        addr_tuple = node.operand_vregs[1]
+        self.assertIsInstance(addr_tuple, tuple)
+        self.assertEqual(addr_tuple[0], addr_vec)
+        self.assertEqual(addr_tuple[1], 3)
+
+        # operand_vregs[2] should be (src_vec, 7)
+        self.assertIn(2, node.operand_vregs)
+        src_tuple = node.operand_vregs[2]
+        self.assertIsInstance(src_tuple, tuple)
+        self.assertEqual(src_tuple[0], src_vec)
+        self.assertEqual(src_tuple[1], 7)
+
+    def test_vstore_addr_from_vector_element_stores_offset(self):
+        """Test that vstore addr from vector element stores offset."""
+        converter = SSAConverter()
+        # Create vector for addr
+        addr_vec = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(70, addr_vec)
+        # Create vector for src
+        src_vec = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(80, src_vec)
+
+        # vstore reads addr from 74 (element 4)
+        instructions = [
+            ("store", ("vstore", 74, 80)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        # operand_vregs[1] should be (addr_vec, 4)
+        self.assertIn(1, node.operand_vregs)
+        addr_tuple = node.operand_vregs[1]
+        self.assertIsInstance(addr_tuple, tuple)
+        self.assertEqual(addr_tuple[0], addr_vec)
+        self.assertEqual(addr_tuple[1], 4)
+
+    def test_select_from_vector_elements_stores_offsets(self):
+        """Test that select from vector elements stores offsets."""
+        converter = SSAConverter()
+        # Create vectors for cond, a, b
+        cond_vec = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(90, cond_vec)
+        a_vec = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(100, a_vec)
+        b_vec = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(110, b_vec)
+
+        # select reads cond from 91 (elem 1), a from 105 (elem 5), b from 117 (elem 7)
+        instructions = [
+            ("flow", ("select", 200, 91, 105, 117)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        # Check all three operands have correct offsets
+        cond_tuple = node.operand_vregs[2]
+        self.assertEqual(cond_tuple, (cond_vec, 1))
+
+        a_tuple = node.operand_vregs[3]
+        self.assertEqual(a_tuple, (a_vec, 5))
+
+        b_tuple = node.operand_vregs[4]
+        self.assertEqual(b_tuple, (b_vec, 7))
+
+    def test_add_imm_from_vector_element_stores_offset(self):
+        """Test that add_imm from vector element stores offset."""
+        converter = SSAConverter()
+        vec_vreg = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(120, vec_vreg)
+
+        # add_imm reads from 126 (element 6)
+        instructions = [
+            ("flow", ("add_imm", 200, 126, 42)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        a_tuple = node.operand_vregs[2]
+        self.assertEqual(a_tuple, (vec_vreg, 6))
+
+    def test_trace_write_from_vector_element_stores_offset(self):
+        """Test that trace_write from vector element stores offset."""
+        converter = SSAConverter()
+        vec_vreg = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(130, vec_vreg)
+
+        # trace_write reads from 134 (element 4)
+        instructions = [
+            ("flow", ("trace_write", 134)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        val_tuple = node.operand_vregs[1]
+        self.assertEqual(val_tuple, (vec_vreg, 4))
+
+    def test_scalar_read_has_zero_offset(self):
+        """Test that reading from a scalar VReg has offset 0."""
+        converter = SSAConverter()
+        # Create a scalar at address 10
+        scalar_vreg = converter._new_vreg(is_vector=False)
+        converter._record_scalar_write(10, scalar_vreg)
+        # Create another scalar for second operand
+        scalar2_vreg = converter._new_vreg(is_vector=False)
+        converter._record_scalar_write(20, scalar2_vreg)
+
+        instructions = [
+            ("alu", ("+", 50, 10, 20)),
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        node = ir_nodes[0]
+        # Both operands should have offset 0
+        src1_tuple = node.operand_vregs[2]
+        self.assertEqual(src1_tuple, (scalar_vreg, 0))
+
+        src2_tuple = node.operand_vregs[3]
+        self.assertEqual(src2_tuple, (scalar2_vreg, 0))
+
+
+class TestSSAConverterScatterLoadPattern(unittest.TestCase):
+    """Tests for the scatter load pattern that was causing bugs."""
+
+    def test_scatter_load_pattern(self):
+        """Test the scatter load pattern: valu computes addresses, then 8 scalar loads."""
+        converter = SSAConverter()
+
+        # Initialize source vectors for the VALU
+        src1_vreg = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(10, src1_vreg)
+        src2_vreg = converter._new_vreg(is_vector=True)
+        converter._record_vector_write(20, src2_vreg)
+
+        instructions = [
+            # VALU computes addresses at 30-37
+            ("valu", ("+", 30, 10, 20)),
+            # 8 scalar loads from the computed addresses
+            ("load", ("load", 50, 30)),  # Element 0
+            ("load", ("load", 51, 31)),  # Element 1
+            ("load", ("load", 52, 32)),  # Element 2
+            ("load", ("load", 53, 33)),  # Element 3
+            ("load", ("load", 54, 34)),  # Element 4
+            ("load", ("load", 55, 35)),  # Element 5
+            ("load", ("load", 56, 36)),  # Element 6
+            ("load", ("load", 57, 37)),  # Element 7
+        ]
+        ir_nodes = converter.convert(instructions)
+
+        # The VALU creates a vector VReg
+        valu_vreg = ir_nodes[0].dest
+        self.assertTrue(valu_vreg.is_vector)
+
+        # Each load should reference the VALU vreg with the correct offset
+        for i in range(8):
+            load_node = ir_nodes[1 + i]
+            self.assertEqual(load_node.op, "load")
+
+            # Check the address operand has the correct offset
+            addr_tuple = load_node.operand_vregs[2]
+            self.assertIsInstance(addr_tuple, tuple)
+            self.assertEqual(addr_tuple[0], valu_vreg)
+            self.assertEqual(addr_tuple[1], i)  # Offset should be 0, 1, 2, ..., 7
+
+            # Check uses includes the VALU vreg
+            self.assertIn(valu_vreg, load_node.uses)

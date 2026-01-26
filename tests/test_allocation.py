@@ -10,13 +10,13 @@ Tests cover:
 """
 
 import unittest
-from scheduler import (
+from compiler import (
     AllocationState, AllocationError,
     _compute_last_use_idx, _expire_allocations, _allocate_vreg,
     _allocate_scalar, _allocate_vector, _rewrite_instruction,
-    schedule, build_dep_graph
+    schedule, build_dep_graph,
+    VReg, IRNode, DepNode,
 )
-from compiler_types import VReg, IRNode, DepNode
 from problem import VLEN, SCRATCH_SIZE
 
 
@@ -26,7 +26,7 @@ class TestAddressAssignment(unittest.TestCase):
     def test_scalar_gets_single_address(self):
         """A scalar VReg gets exactly one address."""
         state = AllocationState()
-        vreg = VReg(id=0, is_vector=False, physical_base=10)
+        vreg = VReg(id=0, is_vector=False)
         state.last_use_idx[vreg] = 0
         addr = _allocate_vreg(state, vreg, 0)
         self.assertEqual(addr, SCRATCH_SIZE - 1)  # First scalar at top
@@ -35,7 +35,7 @@ class TestAddressAssignment(unittest.TestCase):
     def test_vector_gets_contiguous_addresses(self):
         """A vector VReg gets VLEN contiguous addresses."""
         state = AllocationState()
-        vreg = VReg(id=0, is_vector=True, physical_base=10)
+        vreg = VReg(id=0, is_vector=True)
         state.last_use_idx[vreg] = 0
         base = _allocate_vreg(state, vreg, 0)
         self.assertEqual(base, 0)  # First vector at bottom
@@ -46,7 +46,7 @@ class TestAddressAssignment(unittest.TestCase):
     def test_multiple_scalars_different_addresses(self):
         """Multiple scalar VRegs get different addresses."""
         state = AllocationState()
-        vregs = [VReg(id=i, is_vector=False, physical_base=i) for i in range(3)]
+        vregs = [VReg(id=i, is_vector=False) for i in range(3)]
         for vreg in vregs:
             state.last_use_idx[vreg] = 10  # All live until idx 10
 
@@ -59,7 +59,7 @@ class TestAddressAssignment(unittest.TestCase):
     def test_multiple_vectors_non_overlapping(self):
         """Multiple vector VRegs get non-overlapping address ranges."""
         state = AllocationState()
-        vregs = [VReg(id=i, is_vector=True, physical_base=i * VLEN) for i in range(3)]
+        vregs = [VReg(id=i, is_vector=True) for i in range(3)]
         for vreg in vregs:
             state.last_use_idx[vreg] = 10
 
@@ -80,16 +80,16 @@ class TestLiveRangeTracking(unittest.TestCase):
 
     def test_last_use_computed_correctly(self):
         """Last use index is computed from uses in IRNodes."""
-        vreg0 = VReg(id=0, is_vector=False, physical_base=0)
-        vreg1 = VReg(id=1, is_vector=False, physical_base=1)
+        vreg0 = VReg(id=0, is_vector=False)
+        vreg1 = VReg(id=1, is_vector=False)
 
         ir_nodes = [
-            IRNode(engine="load", op="const", dest=vreg0, operands=[],
+            IRNode(engine="load", op="const", dest=vreg0, operand_vregs={},
                    original_args=("const", 0, 10), uses=[]),
-            IRNode(engine="load", op="const", dest=vreg1, operands=[],
+            IRNode(engine="load", op="const", dest=vreg1, operand_vregs={},
                    original_args=("const", 1, 20), uses=[]),
-            IRNode(engine="alu", op="+", dest=VReg(id=2, is_vector=False, physical_base=2),
-                   operands=[vreg0, vreg1], original_args=("+", 2, 0, 1), uses=[vreg0, vreg1]),
+            IRNode(engine="alu", op="+", dest=VReg(id=2, is_vector=False),
+                   operand_vregs={2: vreg0, 3: vreg1}, original_args=("+", 2, 0, 1), uses=[vreg0, vreg1]),
         ]
         dep_nodes = [DepNode(ir_node=ir) for ir in ir_nodes]
 
@@ -100,7 +100,7 @@ class TestLiveRangeTracking(unittest.TestCase):
     def test_address_freed_after_last_use(self):
         """Address is freed when we pass the last use cycle."""
         state = AllocationState()
-        vreg = VReg(id=0, is_vector=False, physical_base=0)
+        vreg = VReg(id=0, is_vector=False)
         state.last_use_cycle[vreg] = 2  # Last use at cycle 2
 
         # Allocate at cycle 0
@@ -131,8 +131,8 @@ class TestAddressReuse(unittest.TestCase):
     def test_freed_scalar_reused(self):
         """A freed scalar address is reused for new allocation."""
         state = AllocationState()
-        vreg0 = VReg(id=0, is_vector=False, physical_base=0)
-        vreg1 = VReg(id=1, is_vector=False, physical_base=1)
+        vreg0 = VReg(id=0, is_vector=False)
+        vreg1 = VReg(id=1, is_vector=False)
         state.last_use_cycle[vreg0] = 0  # Dies at cycle 0
         state.last_use_cycle[vreg1] = 2
 
@@ -149,8 +149,8 @@ class TestAddressReuse(unittest.TestCase):
     def test_freed_vector_reused(self):
         """A freed vector address is reused for new allocation."""
         state = AllocationState()
-        vreg0 = VReg(id=0, is_vector=True, physical_base=0)
-        vreg1 = VReg(id=1, is_vector=True, physical_base=VLEN)
+        vreg0 = VReg(id=0, is_vector=True)
+        vreg1 = VReg(id=1, is_vector=True)
         state.last_use_cycle[vreg0] = 0
         state.last_use_cycle[vreg1] = 2
 
@@ -162,8 +162,8 @@ class TestAddressReuse(unittest.TestCase):
     def test_no_reuse_while_live(self):
         """Address is not reused while VReg is still live."""
         state = AllocationState()
-        vreg0 = VReg(id=0, is_vector=False, physical_base=0)
-        vreg1 = VReg(id=1, is_vector=False, physical_base=1)
+        vreg0 = VReg(id=0, is_vector=False)
+        vreg1 = VReg(id=1, is_vector=False)
         state.last_use_cycle[vreg0] = 5  # Lives until cycle 5
         state.last_use_cycle[vreg1] = 5
 
@@ -178,8 +178,8 @@ class TestAddressReuse(unittest.TestCase):
         Due to cycle-based tracking, reuse happens in the cycle AFTER the last use.
         """
         state = AllocationState()
-        src_vreg = VReg(id=0, is_vector=False, physical_base=0)
-        dest_vreg = VReg(id=1, is_vector=False, physical_base=1)
+        src_vreg = VReg(id=0, is_vector=False)
+        dest_vreg = VReg(id=1, is_vector=False)
         state.last_use_cycle[src_vreg] = 0  # Last use at cycle 0
         state.last_use_cycle[dest_vreg] = 2
 
@@ -197,11 +197,11 @@ class TestAddressReuse(unittest.TestCase):
         """VRegs that die in cycle N can have their addresses reused in cycle N+1."""
         state = AllocationState()
         # Two VRegs that die at cycle 0
-        vreg0 = VReg(id=0, is_vector=False, physical_base=0)
-        vreg1 = VReg(id=1, is_vector=False, physical_base=1)
+        vreg0 = VReg(id=0, is_vector=False)
+        vreg1 = VReg(id=1, is_vector=False)
         # Two VRegs defined at cycle 1
-        vreg2 = VReg(id=2, is_vector=False, physical_base=2)
-        vreg3 = VReg(id=3, is_vector=False, physical_base=3)
+        vreg2 = VReg(id=2, is_vector=False)
+        vreg3 = VReg(id=3, is_vector=False)
 
         state.last_use_cycle[vreg0] = 0
         state.last_use_cycle[vreg1] = 0
@@ -230,7 +230,7 @@ class TestVectorContiguity(unittest.TestCase):
     def test_vector_addresses_consecutive(self):
         """Vector addresses are always consecutive."""
         state = AllocationState()
-        vreg = VReg(id=0, is_vector=True, physical_base=0)
+        vreg = VReg(id=0, is_vector=True)
         state.last_use_idx[vreg] = 0
 
         base = _allocate_vreg(state, vreg, 0)
@@ -245,7 +245,7 @@ class TestVectorContiguity(unittest.TestCase):
         """Vectors are never fragmented across non-contiguous addresses."""
         state = AllocationState()
         # Allocate several vectors
-        vregs = [VReg(id=i, is_vector=True, physical_base=i * VLEN) for i in range(5)]
+        vregs = [VReg(id=i, is_vector=True) for i in range(5)]
         for vreg in vregs:
             state.last_use_idx[vreg] = 10
 
@@ -266,14 +266,14 @@ class TestMemoryBounds(unittest.TestCase):
         state = AllocationState()
         # Allocate many scalars and vectors
         for i in range(50):
-            vreg = VReg(id=i, is_vector=False, physical_base=i)
+            vreg = VReg(id=i, is_vector=False)
             state.last_use_idx[vreg] = 100
             addr = _allocate_vreg(state, vreg, 0)
             self.assertGreaterEqual(addr, 0)
             self.assertLess(addr, SCRATCH_SIZE)
 
         for i in range(50, 100):
-            vreg = VReg(id=i, is_vector=True, physical_base=(i - 50) * VLEN)
+            vreg = VReg(id=i, is_vector=True)
             state.last_use_idx[vreg] = 100
             base = _allocate_vreg(state, vreg, 0)
             self.assertGreaterEqual(base, 0)
@@ -289,7 +289,7 @@ class TestMemoryBounds(unittest.TestCase):
 
         # Allocate vectors
         for i in range(n_vectors):
-            vreg = VReg(id=i, is_vector=True, physical_base=i * VLEN)
+            vreg = VReg(id=i, is_vector=True)
             state.last_use_idx[vreg] = 10000
             try:
                 _allocate_vreg(state, vreg, 0)
@@ -298,7 +298,7 @@ class TestMemoryBounds(unittest.TestCase):
 
         # Allocate scalars until we run out
         for i in range(n_scalars):
-            vreg = VReg(id=n_vectors + i, is_vector=False, physical_base=1000 + i)
+            vreg = VReg(id=n_vectors + i, is_vector=False)
             state.last_use_idx[vreg] = 10000
             try:
                 _allocate_vreg(state, vreg, 0)
@@ -314,9 +314,9 @@ class TestInstructionRewriting(unittest.TestCase):
     def test_alu_rewritten_correctly(self):
         """ALU instruction addresses are rewritten correctly."""
         state = AllocationState()
-        src1 = VReg(id=0, is_vector=False, physical_base=10)
-        src2 = VReg(id=1, is_vector=False, physical_base=20)
-        dest = VReg(id=2, is_vector=False, physical_base=30)
+        src1 = VReg(id=0, is_vector=False)
+        src2 = VReg(id=1, is_vector=False)
+        dest = VReg(id=2, is_vector=False)
 
         state.vreg_to_phys[src1] = 100
         state.vreg_to_phys[src2] = 200
@@ -324,7 +324,7 @@ class TestInstructionRewriting(unittest.TestCase):
 
         ir_node = IRNode(
             engine="alu", op="+", dest=dest,
-            operands=[src1, src2],
+            operand_vregs={2: src1, 3: src2},
             original_args=("+", 30, 10, 20),
             uses=[src1, src2]
         )
@@ -335,9 +335,9 @@ class TestInstructionRewriting(unittest.TestCase):
     def test_valu_binary_rewritten_correctly(self):
         """VALU binary instruction addresses are rewritten correctly."""
         state = AllocationState()
-        src1 = VReg(id=0, is_vector=True, physical_base=0)
-        src2 = VReg(id=1, is_vector=True, physical_base=8)
-        dest = VReg(id=2, is_vector=True, physical_base=16)
+        src1 = VReg(id=0, is_vector=True)
+        src2 = VReg(id=1, is_vector=True)
+        dest = VReg(id=2, is_vector=True)
 
         state.vreg_to_phys[src1] = 0
         state.vreg_to_phys[src2] = 8
@@ -345,7 +345,7 @@ class TestInstructionRewriting(unittest.TestCase):
 
         ir_node = IRNode(
             engine="valu", op="+", dest=dest,
-            operands=[src1, src2],
+            operand_vregs={2: src1, 3: src2},
             original_args=("+", 16, 0, 8),
             uses=[src1, src2]
         )
@@ -356,15 +356,15 @@ class TestInstructionRewriting(unittest.TestCase):
     def test_vbroadcast_rewritten_correctly(self):
         """vbroadcast instruction addresses are rewritten correctly."""
         state = AllocationState()
-        src = VReg(id=0, is_vector=False, physical_base=10)
-        dest = VReg(id=1, is_vector=True, physical_base=0)
+        src = VReg(id=0, is_vector=False)
+        dest = VReg(id=1, is_vector=True)
 
         state.vreg_to_phys[src] = 100
         state.vreg_to_phys[dest] = 0
 
         ir_node = IRNode(
             engine="valu", op="vbroadcast", dest=dest,
-            operands=[src],
+            operand_vregs={2: src},
             original_args=("vbroadcast", 0, 10),
             uses=[src]
         )
@@ -375,12 +375,12 @@ class TestInstructionRewriting(unittest.TestCase):
     def test_const_rewritten_correctly(self):
         """const instruction dest is rewritten, value preserved."""
         state = AllocationState()
-        dest = VReg(id=0, is_vector=False, physical_base=10)
+        dest = VReg(id=0, is_vector=False)
         state.vreg_to_phys[dest] = 100
 
         ir_node = IRNode(
             engine="load", op="const", dest=dest,
-            operands=[],
+            operand_vregs={},
             original_args=("const", 10, 42),
             uses=[]
         )
@@ -391,15 +391,15 @@ class TestInstructionRewriting(unittest.TestCase):
     def test_load_rewritten_correctly(self):
         """load instruction addresses are rewritten correctly."""
         state = AllocationState()
-        addr_vreg = VReg(id=0, is_vector=False, physical_base=10)
-        dest = VReg(id=1, is_vector=False, physical_base=20)
+        addr_vreg = VReg(id=0, is_vector=False)
+        dest = VReg(id=1, is_vector=False)
 
         state.vreg_to_phys[addr_vreg] = 100
         state.vreg_to_phys[dest] = 200
 
         ir_node = IRNode(
             engine="load", op="load", dest=dest,
-            operands=[addr_vreg],
+            operand_vregs={2: addr_vreg},
             original_args=("load", 20, 10),
             uses=[addr_vreg]
         )
@@ -410,15 +410,15 @@ class TestInstructionRewriting(unittest.TestCase):
     def test_store_rewritten_correctly(self):
         """store instruction addresses are rewritten correctly."""
         state = AllocationState()
-        addr_vreg = VReg(id=0, is_vector=False, physical_base=10)
-        src_vreg = VReg(id=1, is_vector=False, physical_base=20)
+        addr_vreg = VReg(id=0, is_vector=False)
+        src_vreg = VReg(id=1, is_vector=False)
 
         state.vreg_to_phys[addr_vreg] = 100
         state.vreg_to_phys[src_vreg] = 200
 
         ir_node = IRNode(
             engine="store", op="store", dest=None,
-            operands=[addr_vreg, src_vreg],
+            operand_vregs={1: addr_vreg, 2: src_vreg},
             original_args=("store", 10, 20),
             uses=[addr_vreg, src_vreg]
         )
@@ -429,10 +429,10 @@ class TestInstructionRewriting(unittest.TestCase):
     def test_select_rewritten_correctly(self):
         """select instruction addresses are rewritten correctly."""
         state = AllocationState()
-        cond = VReg(id=0, is_vector=False, physical_base=10)
-        a = VReg(id=1, is_vector=False, physical_base=20)
-        b = VReg(id=2, is_vector=False, physical_base=30)
-        dest = VReg(id=3, is_vector=False, physical_base=40)
+        cond = VReg(id=0, is_vector=False)
+        a = VReg(id=1, is_vector=False)
+        b = VReg(id=2, is_vector=False)
+        dest = VReg(id=3, is_vector=False)
 
         state.vreg_to_phys[cond] = 100
         state.vreg_to_phys[a] = 200
@@ -441,7 +441,7 @@ class TestInstructionRewriting(unittest.TestCase):
 
         ir_node = IRNode(
             engine="flow", op="select", dest=dest,
-            operands=[cond, a, b],
+            operand_vregs={2: cond, 3: a, 4: b},
             original_args=("select", 40, 10, 20, 30),
             uses=[cond, a, b]
         )
@@ -452,12 +452,12 @@ class TestInstructionRewriting(unittest.TestCase):
     def test_trace_write_rewritten_correctly(self):
         """trace_write instruction address is rewritten correctly."""
         state = AllocationState()
-        val = VReg(id=0, is_vector=False, physical_base=10)
+        val = VReg(id=0, is_vector=False)
         state.vreg_to_phys[val] = 100
 
         ir_node = IRNode(
             engine="flow", op="trace_write", dest=None,
-            operands=[val],
+            operand_vregs={1: val},
             original_args=("trace_write", 10),
             uses=[val]
         )
@@ -471,7 +471,7 @@ class TestCoalescedScalarAllocation(unittest.TestCase):
 
     def test_scatter_loads_coalesced_for_valu(self):
         """Scalar loads used as vector operand in VALU are allocated contiguously."""
-        from ssa_converter import SSAConverter
+        from compiler import SSAConverter
         from compiler import IRCompiler
 
         # Pattern: 8 scalar loads followed by VALU that uses them as a vector
@@ -739,7 +739,7 @@ class TestScheduleWithAllocation(unittest.TestCase):
 
     def test_simple_chain_allocated(self):
         """Simple instruction chain gets allocated correctly."""
-        from ssa_converter import SSAConverter
+        from compiler import SSAConverter
 
         converter = SSAConverter()
         ir_nodes = converter.convert([
@@ -767,7 +767,7 @@ class TestScheduleWithAllocation(unittest.TestCase):
 
     def test_parallel_ops_different_addresses(self):
         """Parallel operations that are live simultaneously get different addresses."""
-        from ssa_converter import SSAConverter
+        from compiler import SSAConverter
 
         converter = SSAConverter()
         # All three values are used in the final ALU, so they must be live simultaneously

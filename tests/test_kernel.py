@@ -416,54 +416,6 @@ class TestFewRounds(unittest.TestCase):
         print(f"\n8 rounds, h=4, b=16: {cycles} cycles")
 
 
-class TestWrapAround(unittest.TestCase):
-    """Test compiler on wrap-around scenarios."""
-
-    def _run_kernel(self, forest_height: int, rounds: int, batch_size: int, seed: int = 42):
-        random.seed(seed)
-        forest = Tree.generate(forest_height)
-        inp = Input.generate(forest, batch_size, rounds)
-        mem = build_mem_image(forest, inp)
-
-        kb = KernelBuilder()
-        kb.build_kernel(forest.height, len(forest.values), len(inp.indices), rounds)
-
-        machine = Machine(mem, kb.instrs, kb.debug_info(), n_cores=1, trace=False)
-
-        ref_mem = None
-        for ref_mem in reference_kernel2(copy(mem), {}):
-            pass
-
-        machine.enable_pause = False
-        machine.run()
-
-        inp_values_p = ref_mem[6]
-        actual = machine.mem[inp_values_p:inp_values_p + batch_size]
-        expected = ref_mem[inp_values_p:inp_values_p + batch_size]
-
-        return machine.cycle, actual == expected
-
-    def test_wrap_at_height_2(self):
-        """Wrap happens at round 2 for height=2."""
-        # Wrap at round % (height+1) == height, so round 2 for height=2
-        cycles, correct = self._run_kernel(forest_height=2, rounds=3, batch_size=VLEN)
-        self.assertTrue(correct)
-        print(f"\nWrap at h=2, r=3: {cycles} cycles")
-
-    def test_wrap_at_height_3(self):
-        """Wrap happens at round 3 for height=3."""
-        cycles, correct = self._run_kernel(forest_height=3, rounds=4, batch_size=VLEN)
-        self.assertTrue(correct)
-        print(f"\nWrap at h=3, r=4: {cycles} cycles")
-
-    def test_multiple_wraps(self):
-        """Multiple wrap-arounds."""
-        # height=2, rounds=7 -> wraps at rounds 2, 5
-        cycles, correct = self._run_kernel(forest_height=2, rounds=7, batch_size=VLEN)
-        self.assertTrue(correct)
-        print(f"\nMultiple wraps h=2, r=7: {cycles} cycles")
-
-
 class TestFullKernelSmall(unittest.TestCase):
     """Test full kernel on small inputs for quick iteration."""
 

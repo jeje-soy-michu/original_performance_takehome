@@ -1,8 +1,7 @@
 """Tests for scheduler module (dep graph, DCE, scheduling)."""
 
 import unittest
-from ssa_converter import SSAConverter
-from scheduler import build_dep_graph, eliminate_dead_code, schedule
+from compiler import SSAConverter, build_dep_graph, eliminate_dead_code, schedule
 from problem import SLOT_LIMITS
 
 

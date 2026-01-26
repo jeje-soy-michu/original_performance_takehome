@@ -1,7 +1,7 @@
 """Unit tests for SSA/IR data structures."""
 
 import unittest
-from compiler_types import VReg, AddressState, IRNode
+from compiler import VReg, AddressState, IRNode
 
 
 class TestVReg(unittest.TestCase):
@@ -9,33 +9,31 @@ class TestVReg(unittest.TestCase):
 
     def test_vreg_creation(self):
         """Test basic VReg creation with all fields."""
-        vreg = VReg(id=0, is_vector=False, physical_base=10)
+        vreg = VReg(id=0, is_vector=False)
         self.assertEqual(vreg.id, 0)
         self.assertFalse(vreg.is_vector)
-        self.assertEqual(vreg.physical_base, 10)
 
     def test_vreg_defaults(self):
         """Test VReg default values."""
         vreg = VReg(id=5)
         self.assertEqual(vreg.id, 5)
         self.assertFalse(vreg.is_vector)
-        self.assertEqual(vreg.physical_base, 0)
 
     def test_vreg_vector(self):
         """Test VReg for vector values."""
-        vreg = VReg(id=1, is_vector=True, physical_base=20)
+        vreg = VReg(id=1, is_vector=True)
         self.assertTrue(vreg.is_vector)
 
     def test_vreg_hash_by_id(self):
         """Test that VReg hashes by id only."""
-        v1 = VReg(id=0, is_vector=False, physical_base=10)
-        v2 = VReg(id=0, is_vector=True, physical_base=20)
+        v1 = VReg(id=0, is_vector=False)
+        v2 = VReg(id=0, is_vector=True)
         self.assertEqual(hash(v1), hash(v2))
 
     def test_vreg_equality_by_id(self):
         """Test that VReg equality is by id only."""
-        v1 = VReg(id=0, is_vector=False, physical_base=10)
-        v2 = VReg(id=0, is_vector=True, physical_base=20)
+        v1 = VReg(id=0, is_vector=False)
+        v2 = VReg(id=0, is_vector=True)
         self.assertEqual(v1, v2)
 
     def test_vreg_inequality(self):
@@ -72,7 +70,7 @@ class TestAddressState(unittest.TestCase):
 
     def test_address_state_vector_element(self):
         """Test AddressState for vector element."""
-        vreg = VReg(id=1, is_vector=True, physical_base=20)
+        vreg = VReg(id=1, is_vector=True)
         state = AddressState(vreg=vreg, element_offset=3)
         self.assertEqual(state.element_offset, 3)
 
@@ -88,33 +86,34 @@ class TestIRNode(unittest.TestCase):
 
     def test_irnode_alu_creation(self):
         """Test IRNode creation for ALU instruction."""
-        dest = VReg(id=0, physical_base=10)
-        src1 = VReg(id=1, physical_base=1)
-        src2 = VReg(id=2, physical_base=2)
+        dest = VReg(id=0)
+        src1 = VReg(id=1)
+        src2 = VReg(id=2)
         node = IRNode(
             engine="alu",
             op="+",
             dest=dest,
-            operands=[src1, src2],
+            operand_vregs={2: src1, 3: src2},
             original_args=("+", 10, 1, 2),
             uses=[src1, src2],
         )
         self.assertEqual(node.engine, "alu")
         self.assertEqual(node.op, "+")
         self.assertEqual(node.dest, dest)
-        self.assertEqual(len(node.operands), 2)
+        self.assertEqual(len(node.operand_vregs), 2)
         self.assertEqual(len(node.uses), 2)
 
     def test_irnode_store_no_dest(self):
         """Test IRNode for store has no dest."""
-        src = VReg(id=0)
+        addr = VReg(id=0)
+        src = VReg(id=1)
         node = IRNode(
             engine="store",
             op="store",
             dest=None,
-            operands=[src],
+            operand_vregs={1: addr, 2: src},
             original_args=("store", 100, 10),
-            uses=[src],
+            uses=[addr, src],
         )
         self.assertIsNone(node.dest)
 
@@ -124,7 +123,7 @@ class TestIRNode(unittest.TestCase):
             engine="store",
             op="store",
             dest=None,
-            operands=[],
+            operand_vregs={},
             original_args=("store", 100, 10),
         )
         self.assertTrue(node.has_side_effect())
@@ -135,7 +134,7 @@ class TestIRNode(unittest.TestCase):
             engine="store",
             op="vstore",
             dest=None,
-            operands=[],
+            operand_vregs={},
             original_args=("vstore", 100, 10),
         )
         self.assertTrue(node.has_side_effect())
@@ -146,7 +145,7 @@ class TestIRNode(unittest.TestCase):
             engine="flow",
             op="trace_write",
             dest=None,
-            operands=[],
+            operand_vregs={},
             original_args=("trace_write", 10),
         )
         self.assertTrue(node.has_side_effect())
@@ -157,7 +156,7 @@ class TestIRNode(unittest.TestCase):
             engine="alu",
             op="+",
             dest=VReg(id=0),
-            operands=[],
+            operand_vregs={},
             original_args=("+", 10, 1, 2),
         )
         self.assertFalse(node.has_side_effect())
@@ -168,7 +167,7 @@ class TestIRNode(unittest.TestCase):
             engine="valu",
             op="+",
             dest=VReg(id=0, is_vector=True),
-            operands=[],
+            operand_vregs={},
             original_args=("+", 10, 20, 30),
         )
         self.assertFalse(node.has_side_effect())
@@ -179,7 +178,7 @@ class TestIRNode(unittest.TestCase):
             engine="load",
             op="load",
             dest=VReg(id=0),
-            operands=[],
+            operand_vregs={},
             original_args=("load", 10, 100),
         )
         self.assertFalse(node.has_side_effect())
@@ -190,7 +189,7 @@ class TestIRNode(unittest.TestCase):
             engine="flow",
             op="select",
             dest=VReg(id=0),
-            operands=[],
+            operand_vregs={},
             original_args=("select", 10, 1, 2, 3),
         )
         self.assertFalse(node.has_side_effect())
@@ -201,7 +200,7 @@ class TestIRNode(unittest.TestCase):
             engine="flow",
             op="vselect",
             dest=VReg(id=0, is_vector=True),
-            operands=[],
+            operand_vregs={},
             original_args=("vselect", 10, 20, 30, 40),
         )
         self.assertFalse(node.has_side_effect())
@@ -212,7 +211,7 @@ class TestIRNode(unittest.TestCase):
             engine="flow",
             op="add_imm",
             dest=VReg(id=0),
-            operands=[],
+            operand_vregs={},
             original_args=("add_imm", 10, 5, 42),
         )
         self.assertFalse(node.has_side_effect())
@@ -223,7 +222,7 @@ class TestIRNode(unittest.TestCase):
             engine="alu",
             op="+",
             dest=VReg(id=0),
-            operands=[],
+            operand_vregs={},
             original_args=("+", 10, 1, 2),
         )
         self.assertEqual(node.uses, [])

@@ -28,7 +28,7 @@ class InstructionFormat:
 # Instruction formats by (engine, op)
 # For ops where op can be any binary operator, use None as the op key
 
-FORMATS: dict[tuple[str, str | None], InstructionFormat] = {
+INSTRUCTION_FORMATS: dict[tuple[str, str | None], InstructionFormat] = {
     # ALU: (op, dest, src1, src2)
     ("alu", None): InstructionFormat(
         dest_idx=1,
@@ -138,6 +138,9 @@ FORMATS: dict[tuple[str, str | None], InstructionFormat] = {
     ),
 }
 
+# Backward compatibility alias
+FORMATS = INSTRUCTION_FORMATS
+
 
 def get_format(engine: str, op: str) -> InstructionFormat:
     """Get the instruction format for a given engine and op.
@@ -145,10 +148,10 @@ def get_format(engine: str, op: str) -> InstructionFormat:
     Falls back to (engine, None) for generic binary ops.
     """
     key = (engine, op)
-    if key in FORMATS:
-        return FORMATS[key]
+    if key in INSTRUCTION_FORMATS:
+        return INSTRUCTION_FORMATS[key]
     # Fall back to generic format for the engine (e.g., binary ALU/VALU ops)
     generic_key = (engine, None)
-    if generic_key in FORMATS:
-        return FORMATS[generic_key]
+    if generic_key in INSTRUCTION_FORMATS:
+        return INSTRUCTION_FORMATS[generic_key]
     raise KeyError(f"Unknown instruction format: {engine}.{op}")

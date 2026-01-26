@@ -7,10 +7,11 @@ This module handles the core compilation steps after SSA conversion:
 4. Allocate physical addresses to VRegs during scheduling
 """
 
+import heapq
 from dataclasses import dataclass, field
 from pathlib import Path
-from problem import SLOT_LIMITS, VLEN, SCRATCH_SIZE, Instruction
-from compiler_types import VReg, IRNode, DepNode
+from problem import SLOT_LIMITS, VLEN, SCRATCH_SIZE
+from .types import VReg, IRNode, DepNode
 
 IR_DUMP_DIR = Path("ir_dumps")
 
@@ -22,14 +23,20 @@ class AllocationError(Exception):
 
 @dataclass
 class AllocationState:
-    """Tracks allocation during scheduling."""
+    """Tracks allocation during scheduling.
+
+    Uses min-heaps for active allocations to enable O(log n) expiration
+    instead of O(n) linear scan. Heap entries are (last_use_cycle, vreg_id, vreg)
+    where vreg_id is used for stable ordering when cycles are equal.
+    """
     vreg_to_phys: dict[VReg, int] = field(default_factory=dict)
     last_use_idx: dict[VReg, int] = field(default_factory=dict)  # DepNode index of last use
     last_use_cycle: dict[VReg, int] = field(default_factory=dict)  # Scheduled cycle of last use
 
-    # Active allocations: (last_use_cycle, vreg)
-    active_scalars: list[tuple[int, VReg]] = field(default_factory=list)
-    active_vectors: list[tuple[int, VReg]] = field(default_factory=list)
+    # Active allocations as min-heaps: (last_use_cycle, vreg_id, vreg)
+    # Using vreg_id for stable ordering when cycles are equal
+    active_scalars: list[tuple[int, int, VReg]] = field(default_factory=list)
+    active_vectors: list[tuple[int, int, VReg]] = field(default_factory=list)
 
     # Free pools for reuse
     free_scalars: list[int] = field(default_factory=list)
@@ -142,64 +149,40 @@ def _compute_last_use_idx(dep_nodes: list[DepNode]) -> dict[VReg, int]:
     return last_use
 
 
-def _find_coalesced_scalars(dep_nodes: list[DepNode]) -> dict[VReg, tuple[VReg, int]]:
-    """Find scalar VRegs that must be allocated to contiguous addresses.
+def _find_coalesced_groups(dep_nodes: list[DepNode]) -> dict[VReg, tuple[VReg, int]]:
+    """Find groups of VRegs that must be allocated contiguously.
 
-    This happens when multiple scalar VRegs are used together as a vector operand
-    in a VALU instruction or vstore. The scalars must be placed at contiguous
-    addresses so the instruction can read/write them as a vector.
+    Uses operand_vregs to detect coalesced groups. When operand_vregs[pos]
+    is a list of VRegs, those VRegs must be allocated to contiguous addresses.
 
     Returns a dict mapping each coalesced VReg to (base_vreg, offset).
     """
     coalesced: dict[VReg, tuple[VReg, int]] = {}
+    seen_groups: set[int] = set()  # Track groups by first VReg ID
 
     for dep_node in dep_nodes:
         ir = dep_node.ir_node
-        args = ir.original_args
-        op = args[0] if args else None
 
-        # Collect vector base addresses that need contiguous scalars
-        vector_bases: list[int] = []
+        for pos, vreg_or_list in ir.operand_vregs.items():
+            if isinstance(vreg_or_list, list) and len(vreg_or_list) > 1:
+                # This is a coalesced group
+                base_vreg = vreg_or_list[0]
 
-        if ir.engine == "valu":
-            if op == "vbroadcast":
-                # vbroadcast uses a single scalar, no coalescing needed
-                continue
-            elif op == "multiply_add":
-                vector_bases = [args[2], args[3], args[4]]  # a, b, c
-            else:
-                # Binary ops: src1 and src2 are vector bases
-                vector_bases = [args[2], args[3]]
+                # Skip if we've already processed this group
+                if base_vreg.id in seen_groups:
+                    continue
+                seen_groups.add(base_vreg.id)
 
-        elif ir.engine == "store" and op == "vstore":
-            # vstore src is a vector base
-            vector_bases = [args[2]]
-
-        elif ir.engine == "flow" and op == "vselect":
-            # vselect: cond, a, b are vector bases
-            vector_bases = [args[2], args[3], args[4]]
-
-        # For each vector base, check if the uses contain multiple scalars
-        # that originally came from contiguous addresses starting at that base
-        for base_addr in vector_bases:
-            # Find all scalar VRegs in uses that have physical_base in [base_addr, base_addr+VLEN)
-            scalars_at_base: list[tuple[int, VReg]] = []
-            for vreg in ir.uses:
-                if not vreg.is_vector:
-                    offset = vreg.physical_base - base_addr
-                    if 0 <= offset < VLEN:
-                        scalars_at_base.append((offset, vreg))
-
-            # If we have multiple scalars forming a vector, they need to be coalesced
-            if len(scalars_at_base) > 1:
-                # Sort by offset to find the base vreg (offset 0)
-                scalars_at_base.sort(key=lambda x: x[0])
-                base_vreg = scalars_at_base[0][1]
-                for offset, vreg in scalars_at_base:
+                # Map each VReg in the group to (base, offset)
+                for offset, vreg in enumerate(vreg_or_list):
                     if vreg not in coalesced:
                         coalesced[vreg] = (base_vreg, offset)
 
     return coalesced
+
+
+# Keep old name for backward compatibility
+_find_coalesced_scalars = _find_coalesced_groups
 
 
 def _expire_allocations(state: AllocationState, current_cycle: int) -> None:
@@ -212,28 +195,23 @@ def _expire_allocations(state: AllocationState, current_cycle: int) -> None:
 
     We use < (not <=) because two instructions in the same cycle can't share
     an address if they're both writes.
-    """
-    # Expire scalars - free if last_use_cycle < current_cycle
-    still_active = []
-    for last_use_cycle, vreg in state.active_scalars:
-        if last_use_cycle < current_cycle:
-            addr = state.vreg_to_phys[vreg]
-            state.free_scalars.append(addr)
-            state.reuse_events.append((current_cycle, "freed_scalar", addr, vreg))
-        else:
-            still_active.append((last_use_cycle, vreg))
-    state.active_scalars = still_active
 
-    # Expire vectors - same logic
-    still_active = []
-    for last_use_cycle, vreg in state.active_vectors:
-        if last_use_cycle < current_cycle:
-            addr = state.vreg_to_phys[vreg]
-            state.free_vectors.append(addr)
-            state.reuse_events.append((current_cycle, "freed_vector", addr, vreg))
-        else:
-            still_active.append((last_use_cycle, vreg))
-    state.active_vectors = still_active
+    Uses heap-based expiration for O(k log n) where k = expired items,
+    instead of O(n) linear scan.
+    """
+    # Expire scalars using heap - O(k log n) where k = expired items
+    while state.active_scalars and state.active_scalars[0][0] < current_cycle:
+        last_use_cycle, _, vreg = heapq.heappop(state.active_scalars)
+        addr = state.vreg_to_phys[vreg]
+        state.free_scalars.append(addr)
+        state.reuse_events.append((current_cycle, "freed_scalar", addr, vreg))
+
+    # Expire vectors using heap - same logic
+    while state.active_vectors and state.active_vectors[0][0] < current_cycle:
+        last_use_cycle, _, vreg = heapq.heappop(state.active_vectors)
+        addr = state.vreg_to_phys[vreg]
+        state.free_vectors.append(addr)
+        state.reuse_events.append((current_cycle, "freed_vector", addr, vreg))
 
 
 def _allocate_scalar(state: AllocationState, current_idx: int) -> int:
@@ -276,16 +254,9 @@ def _allocate_vreg(state: AllocationState, vreg: VReg, current_cycle: int) -> in
     # Check if this is a coalesced scalar
     if vreg in state.coalesced_scalars:
         base_vreg, offset = state.coalesced_scalars[vreg]
-        if base_vreg in state.vreg_to_phys:
-            # Base already allocated, compute our address from it
-            addr = state.vreg_to_phys[base_vreg] + offset
-            state.vreg_to_phys[vreg] = addr
-            # Track as active scalar for expiration
-            last_use_cycle = state.last_use_cycle.get(vreg, float('inf'))
-            state.active_scalars.append((last_use_cycle, vreg))
-            state.peak_scalars = max(state.peak_scalars, len(state.active_scalars))
-            return addr
-        elif base_vreg == vreg:
+
+        # Check if this IS the base vreg (offset == 0 and base_vreg == vreg)
+        if base_vreg == vreg:
             # This IS the base vreg - allocate a vector-sized block for the group
             # Allocate contiguous addresses (use vector allocation for simplicity)
             base_addr = _allocate_vector(state, current_cycle)
@@ -293,23 +264,40 @@ def _allocate_vreg(state: AllocationState, vreg: VReg, current_cycle: int) -> in
 
             # Track as active vector for expiration (the whole group expires together)
             last_use_cycle = state.last_use_cycle.get(vreg, float('inf'))
-            state.active_vectors.append((last_use_cycle, vreg))
+            heapq.heappush(state.active_vectors, (last_use_cycle, vreg.id, vreg))
             current_vectors = len(state.active_vectors) * VLEN
             state.peak_vectors = max(state.peak_vectors, current_vectors)
             return base_addr
+
+        # Non-base member: ensure base is allocated first
+        if base_vreg not in state.vreg_to_phys:
+            _allocate_vreg(state, base_vreg, current_cycle)
+
+        # Now base is guaranteed to be allocated
+        # Compute our address from the base
+        addr = state.vreg_to_phys[base_vreg] + offset
+        state.vreg_to_phys[vreg] = addr
+
+        # IMPORTANT: Do NOT add non-base members to active_scalars!
+        # The base VReg manages the entire contiguous block's lifetime.
+        # Adding members individually would cause premature expiration
+        # and fragmentation of the coalesced group.
+        # (See CODE_REVIEW.md Issue #1 for details)
+
+        return addr
 
     # Use the last_use_cycle if known, otherwise assume it lives forever
     last_use_cycle = state.last_use_cycle.get(vreg, float('inf'))
 
     if vreg.is_vector:
         addr = _allocate_vector(state, current_cycle)
-        state.active_vectors.append((last_use_cycle, vreg))
+        heapq.heappush(state.active_vectors, (last_use_cycle, vreg.id, vreg))
         # Track peak usage
         current_vectors = len(state.active_vectors) * VLEN
         state.peak_vectors = max(state.peak_vectors, current_vectors)
     else:
         addr = _allocate_scalar(state, current_cycle)
-        state.active_scalars.append((last_use_cycle, vreg))
+        heapq.heappush(state.active_scalars, (last_use_cycle, vreg.id, vreg))
         # Track peak usage
         state.peak_scalars = max(state.peak_scalars, len(state.active_scalars))
 
@@ -320,10 +308,21 @@ def _allocate_vreg(state: AllocationState, vreg: VReg, current_cycle: int) -> in
 def _rewrite_instruction(state: AllocationState, ir_node: IRNode) -> tuple:
     """Rewrite instruction with allocated physical addresses.
 
-    Uses instruction_formats.py for format definitions to avoid duplicating
-    format knowledge across the codebase.
+    Uses operand_vregs to directly look up allocated addresses.
+    No more old_to_new mapping or physical_base hacking.
+
+    The machine has read-execute-write semantics, so within a single instruction:
+    - All reads happen first (from source addresses)
+    - Then the operation executes
+    - Then the write happens (to destination address)
+
+    operand_vregs format (standardized):
+    - Scalar operands: (VReg, offset) tuple - base address + offset
+    - Vector operands: list[VReg] - use first VReg's base address
+      - Single vector: [vreg]
+      - Coalesced scalars: [vreg1, vreg2, ..., vreg8]
     """
-    from instruction_formats import get_format
+    from .formats import get_format
 
     args = list(ir_node.original_args)
     engine = ir_node.engine
@@ -332,32 +331,47 @@ def _rewrite_instruction(state: AllocationState, ir_node: IRNode) -> tuple:
     # Get format definition
     fmt = get_format(engine, op)
 
-    # Build old→new map for this instruction's uses
-    old_to_new: dict[int, int] = {}
-    for vreg in ir_node.uses:
-        if vreg not in state.vreg_to_phys:
-            continue
-        old = vreg.physical_base
-        new = state.vreg_to_phys[vreg]
-        if vreg.is_vector:
-            for i in range(VLEN):
-                old_to_new[old + i] = new + i
-        else:
-            old_to_new[old] = new
-
     # Rewrite destination
-    if fmt.dest_idx is not None and ir_node.dest and ir_node.dest in state.vreg_to_phys:
+    if fmt.dest_idx is not None and ir_node.dest:
+        if ir_node.dest not in state.vreg_to_phys:
+            raise AllocationError(f"Destination VReg v{ir_node.dest.id} not allocated")
         args[fmt.dest_idx] = state.vreg_to_phys[ir_node.dest]
 
-    # Rewrite source addresses (skip immediates)
-    for src_idx in fmt.src_indices:
-        if src_idx not in fmt.has_immediate:
-            args[src_idx] = old_to_new.get(args[src_idx], args[src_idx])
+    # Rewrite sources using operand_vregs
+    # Format is now consistent:
+    # - Scalar operands: (VReg, offset) tuple
+    # - Vector operands: list[VReg] (single vector = [vreg], coalesced = [vreg1, vreg2, ...])
+    for pos, vreg_or_list in ir_node.operand_vregs.items():
+        if pos in fmt.has_immediate:
+            continue  # Skip immediates
+
+        if isinstance(vreg_or_list, tuple) and len(vreg_or_list) == 2:
+            # (VReg, offset) tuple - scalar operand with offset
+            vreg, offset = vreg_or_list
+            if not isinstance(vreg, VReg):
+                raise AllocationError(f"Expected VReg in tuple at position {pos}, got {type(vreg)}")
+            if vreg not in state.vreg_to_phys:
+                raise AllocationError(f"Source VReg v{vreg.id} at position {pos} not allocated")
+            args[pos] = state.vreg_to_phys[vreg] + offset
+        elif isinstance(vreg_or_list, list):
+            # List of VRegs - vector operand (single vector or coalesced scalars)
+            # Use the first VReg's address as the base
+            if not vreg_or_list:
+                raise AllocationError(f"Empty VReg list at position {pos}")
+            base_vreg = vreg_or_list[0]
+            if base_vreg not in state.vreg_to_phys:
+                raise AllocationError(f"Base VReg v{base_vreg.id} at position {pos} not allocated")
+            args[pos] = state.vreg_to_phys[base_vreg]
+        elif isinstance(vreg_or_list, VReg):
+            # Single VReg - legacy format, still supported for backward compatibility
+            if vreg_or_list not in state.vreg_to_phys:
+                raise AllocationError(f"Source VReg v{vreg_or_list.id} at position {pos} not allocated")
+            args[pos] = state.vreg_to_phys[vreg_or_list]
 
     return tuple(args)
 
 
-def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[Instruction]:
+def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict]:
     """Schedule instructions into VLIW bundles with integrated register allocation.
 
     Uses a two-pass approach:
@@ -368,10 +382,10 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[Instruction]
         return []
 
     # Pre-pass: Find coalesced scalar groups
-    coalesced_scalars = _find_coalesced_scalars(dep_nodes)
+    coalesced_scalars = _find_coalesced_groups(dep_nodes)
 
     # Pass 1: Determine cycles for all instructions
-    bundles: list[Instruction] = []
+    bundles: list[dict] = []
     for idx, dep_node in enumerate(dep_nodes):
         # Compute minimum schedulable cycle from dependencies
         min_cycle = 0
@@ -430,14 +444,17 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[Instruction]
     # Clear bundles for pass 2
     bundles = [{} for _ in range(max(nodes_by_cycle.keys()) + 1)] if nodes_by_cycle else []
 
-    # Process cycles in order
+    # Pre-allocate all source VRegs before rewriting
+    # This ensures sources are allocated before they're used
     for cycle in sorted(nodes_by_cycle.keys()):
-        # Expire allocations at the start of this cycle
         _expire_allocations(state, cycle)
 
-        # Process all instructions in this cycle
         for dep_node in nodes_by_cycle[cycle]:
-            # Allocate destination VReg (if any)
+            # Allocate all source VRegs first
+            for vreg in dep_node.ir_node.uses:
+                _allocate_vreg(state, vreg, cycle)
+
+            # Then allocate destination VReg (if any)
             if dep_node.ir_node.dest:
                 _allocate_vreg(state, dep_node.ir_node.dest, cycle)
 
@@ -457,7 +474,7 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[Instruction]
     return bundles
 
 
-def _can_pack(bundle: Instruction, engine: str) -> bool:
+def _can_pack(bundle: dict, engine: str) -> bool:
     """Check if an instruction can be packed into a bundle."""
     slot_limit = SLOT_LIMITS[engine]
     if engine not in bundle:
@@ -488,7 +505,7 @@ def _dump_dce(before: int, after: int) -> None:
         f.write(f"Removed: {before - after}\n")
 
 
-def _dump_schedule(bundles: list[Instruction]) -> None:
+def _dump_schedule(bundles: list[dict]) -> None:
     IR_DUMP_DIR.mkdir(exist_ok=True)
     with open(IR_DUMP_DIR / "04_schedule.txt", "w") as f:
         f.write(f"# Schedule: {len(bundles)} cycles\n\n")

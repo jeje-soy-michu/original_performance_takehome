@@ -3,11 +3,18 @@
 For straight-line code (no control flow), this is essentially value numbering -
 each definition gets a unique VReg ID, and reads resolve to the most recent
 definition at that address.
+
+The converter populates operand_vregs with explicit position → VReg mappings:
+- Scalar operands: (VReg, offset) tuple
+- Vector operands: list[VReg] (single vector = [vreg], coalesced = [vreg1, ...])
+
+This standardized format eliminates type inconsistency and simplifies
+instruction rewriting during register allocation.
 """
 
 from pathlib import Path
-from problem import VLEN, Engine
-from compiler_types import VReg, AddressState, IRNode
+from problem import VLEN
+from .types import VReg, AddressState, IRNode
 
 IR_DUMP_DIR = Path("ir_dumps")
 
@@ -19,9 +26,12 @@ class SSAConverter:
         self.vreg_counter: int = 0
         self.addr_state: dict[int, AddressState] = {}
 
-    def _new_vreg(self, is_vector: bool = False, physical_base: int = 0) -> VReg:
-        """Create a new virtual register with a unique ID."""
-        vreg = VReg(id=self.vreg_counter, is_vector=is_vector, physical_base=physical_base)
+    def _new_vreg(self, is_vector: bool = False) -> VReg:
+        """Create a new virtual register with a unique ID.
+
+        VReg is now a pure SSA value identifier - no physical_base.
+        """
+        vreg = VReg(id=self.vreg_counter, is_vector=is_vector)
         self.vreg_counter += 1
         return vreg
 
@@ -40,10 +50,27 @@ class SSAConverter:
             raise ValueError(f"Read from undefined address {addr}")
         return self.addr_state[addr].vreg
 
+    def _resolve_scalar_read_with_offset(self, addr: int) -> tuple[VReg, int]:
+        """Get the VReg and element offset for a scalar read.
+
+        Returns (vreg, offset) where offset is the element index within the vreg.
+        For scalar vregs, offset is always 0.
+        For vector vregs, offset is the element index (0-7).
+        """
+        if addr not in self.addr_state:
+            raise ValueError(f"Read from undefined address {addr}")
+        state = self.addr_state[addr]
+        return (state.vreg, state.element_offset)
+
     def _resolve_vector_read(self, base: int) -> list[VReg]:
-        """Resolve a vector read, returning unique VRegs covering the range."""
-        seen: set[int] = set()
+        """Resolve a vector read, returning VRegs covering the range in order.
+
+        Returns a list of VRegs. If all 8 elements come from the same vector VReg,
+        returns a single-element list. If elements come from multiple scalars,
+        returns them in order (for coalescing).
+        """
         vregs: list[VReg] = []
+        seen: set[int] = set()
         for i in range(VLEN):
             addr = base + i
             if addr not in self.addr_state:
@@ -54,7 +81,7 @@ class SSAConverter:
                 vregs.append(vreg)
         return vregs
 
-    def convert(self, instructions: list[tuple[Engine, tuple]], debug: bool = False) -> list[IRNode]:
+    def convert(self, instructions: list[tuple[str, tuple]], debug: bool = False) -> list[IRNode]:
         """Convert physical instructions to IR with virtual registers."""
         ir_nodes = []
         for engine, args in instructions:
@@ -76,7 +103,7 @@ class SSAConverter:
                 uses = ", ".join(f"v{v.id}" for v in node.uses)
                 f.write(f"[{i:3d}] {node.engine}.{node.op:12s} {dest:6s} <- {node.original_args} (uses: [{uses}])\n")
 
-    def _convert_instruction(self, engine: Engine, args: tuple) -> IRNode:
+    def _convert_instruction(self, engine: str, args: tuple) -> IRNode:
         """Convert a single instruction to IRNode."""
         if engine == "alu":
             return self._convert_alu(args)
@@ -95,10 +122,10 @@ class SSAConverter:
         """ALU format: (op, dest, src1, src2)"""
         op, dest_addr, src1_addr, src2_addr = args
 
-        src1_vreg = self._resolve_scalar_read(src1_addr)
-        src2_vreg = self._resolve_scalar_read(src2_addr)
+        src1_vreg, src1_offset = self._resolve_scalar_read_with_offset(src1_addr)
+        src2_vreg, src2_offset = self._resolve_scalar_read_with_offset(src2_addr)
 
-        dest_vreg = self._new_vreg(is_vector=False, physical_base=dest_addr)
+        dest_vreg = self._new_vreg(is_vector=False)
         self._record_scalar_write(dest_addr, dest_vreg)
 
         uses = [src1_vreg] if src1_vreg.id == src2_vreg.id else [src1_vreg, src2_vreg]
@@ -107,7 +134,7 @@ class SSAConverter:
             engine="alu",
             op=op,
             dest=dest_vreg,
-            operands=[src1_vreg, src2_vreg],
+            operand_vregs={2: (src1_vreg, src1_offset), 3: (src2_vreg, src2_offset)},
             original_args=args,
             uses=uses,
         )
@@ -118,15 +145,15 @@ class SSAConverter:
 
         if op == "vbroadcast":
             _, dest_addr, src_addr = args
-            src_vreg = self._resolve_scalar_read(src_addr)
-            dest_vreg = self._new_vreg(is_vector=True, physical_base=dest_addr)
+            src_vreg, src_offset = self._resolve_scalar_read_with_offset(src_addr)
+            dest_vreg = self._new_vreg(is_vector=True)
             self._record_vector_write(dest_addr, dest_vreg)
 
             return IRNode(
                 engine="valu",
                 op=op,
                 dest=dest_vreg,
-                operands=[src_vreg],
+                operand_vregs={2: (src_vreg, src_offset)},  # Store (vreg, offset) tuple
                 original_args=args,
                 uses=[src_vreg],
             )
@@ -138,7 +165,7 @@ class SSAConverter:
             b_vregs = self._resolve_vector_read(b_addr)
             c_vregs = self._resolve_vector_read(c_addr)
 
-            dest_vreg = self._new_vreg(is_vector=True, physical_base=dest_addr)
+            dest_vreg = self._new_vreg(is_vector=True)
             self._record_vector_write(dest_addr, dest_vreg)
 
             uses = self._unique_vregs(a_vregs + b_vregs + c_vregs)
@@ -147,7 +174,11 @@ class SSAConverter:
                 engine="valu",
                 op=op,
                 dest=dest_vreg,
-                operands=[a_vregs, b_vregs, c_vregs],
+                operand_vregs={
+                    2: a_vregs,  # Always list for vector operands
+                    3: b_vregs,
+                    4: c_vregs,
+                },
                 original_args=args,
                 uses=uses,
             )
@@ -159,7 +190,7 @@ class SSAConverter:
             src1_vregs = self._resolve_vector_read(src1_addr)
             src2_vregs = self._resolve_vector_read(src2_addr)
 
-            dest_vreg = self._new_vreg(is_vector=True, physical_base=dest_addr)
+            dest_vreg = self._new_vreg(is_vector=True)
             self._record_vector_write(dest_addr, dest_vreg)
 
             uses = self._unique_vregs(src1_vregs + src2_vregs)
@@ -168,7 +199,10 @@ class SSAConverter:
                 engine="valu",
                 op=op,
                 dest=dest_vreg,
-                operands=[src1_vregs, src2_vregs],
+                operand_vregs={
+                    2: src1_vregs,  # Always list for vector operands
+                    3: src2_vregs,
+                },
                 original_args=args,
                 uses=uses,
             )
@@ -179,44 +213,45 @@ class SSAConverter:
 
         if op == "load":
             _, dest_addr, addr_addr = args
-            addr_vreg = self._resolve_scalar_read(addr_addr)
-            dest_vreg = self._new_vreg(is_vector=False, physical_base=dest_addr)
+            addr_vreg, addr_offset = self._resolve_scalar_read_with_offset(addr_addr)
+            dest_vreg = self._new_vreg(is_vector=False)
             self._record_scalar_write(dest_addr, dest_vreg)
 
             return IRNode(
                 engine="load",
                 op=op,
                 dest=dest_vreg,
-                operands=[addr_vreg],
+                operand_vregs={2: (addr_vreg, addr_offset)},  # Store (vreg, offset) tuple
                 original_args=args,
                 uses=[addr_vreg],
             )
 
         elif op == "vload":
             _, dest_addr, addr_addr = args
-            addr_vreg = self._resolve_scalar_read(addr_addr)
-            dest_vreg = self._new_vreg(is_vector=True, physical_base=dest_addr)
+            addr_vreg, addr_offset = self._resolve_scalar_read_with_offset(addr_addr)
+            dest_vreg = self._new_vreg(is_vector=True)
             self._record_vector_write(dest_addr, dest_vreg)
 
             return IRNode(
                 engine="load",
                 op=op,
                 dest=dest_vreg,
-                operands=[addr_vreg],
+                operand_vregs={2: (addr_vreg, addr_offset)},
                 original_args=args,
                 uses=[addr_vreg],
             )
 
         elif op == "const":
             _, dest_addr, value = args
-            dest_vreg = self._new_vreg(is_vector=False, physical_base=dest_addr)
+            dest_vreg = self._new_vreg(is_vector=False)
             self._record_scalar_write(dest_addr, dest_vreg)
 
+            # const has no source VRegs, position 2 is an immediate
             return IRNode(
                 engine="load",
                 op=op,
                 dest=dest_vreg,
-                operands=[value],
+                operand_vregs={},  # No VReg operands
                 original_args=args,
                 uses=[],
             )
@@ -224,16 +259,16 @@ class SSAConverter:
         elif op == "load_offset":
             # Note: This instruction isn't used in the current kernel
             _, dest_addr, addr_addr, offset = args
-            addr_vreg = self._resolve_scalar_read(addr_addr + offset)
+            addr_vreg, addr_offset = self._resolve_scalar_read_with_offset(addr_addr + offset)
             actual_dest = dest_addr + offset
-            dest_vreg = self._new_vreg(is_vector=False, physical_base=actual_dest)
+            dest_vreg = self._new_vreg(is_vector=False)
             self._record_scalar_write(actual_dest, dest_vreg)
 
             return IRNode(
                 engine="load",
                 op=op,
                 dest=dest_vreg,
-                operands=[addr_vreg],
+                operand_vregs={2: (addr_vreg, addr_offset)},
                 original_args=args,
                 uses=[addr_vreg],
             )
@@ -247,22 +282,22 @@ class SSAConverter:
 
         if op == "store":
             _, addr_addr, src_addr = args
-            addr_vreg = self._resolve_scalar_read(addr_addr)
-            src_vreg = self._resolve_scalar_read(src_addr)
+            addr_vreg, addr_offset = self._resolve_scalar_read_with_offset(addr_addr)
+            src_vreg, src_offset = self._resolve_scalar_read_with_offset(src_addr)
             uses = [addr_vreg] if addr_vreg.id == src_vreg.id else [addr_vreg, src_vreg]
 
             return IRNode(
                 engine="store",
                 op=op,
                 dest=None,
-                operands=[addr_vreg, src_vreg],
+                operand_vregs={1: (addr_vreg, addr_offset), 2: (src_vreg, src_offset)},
                 original_args=args,
                 uses=uses,
             )
 
         elif op == "vstore":
             _, addr_addr, src_addr = args
-            addr_vreg = self._resolve_scalar_read(addr_addr)
+            addr_vreg, addr_offset = self._resolve_scalar_read_with_offset(addr_addr)
             src_vregs = self._resolve_vector_read(src_addr)
             uses = self._unique_vregs([addr_vreg] + src_vregs)
 
@@ -270,7 +305,10 @@ class SSAConverter:
                 engine="store",
                 op=op,
                 dest=None,
-                operands=[addr_vreg, src_vregs],
+                operand_vregs={
+                    1: (addr_vreg, addr_offset),
+                    2: src_vregs,  # Always list for vector operands
+                },
                 original_args=args,
                 uses=uses,
             )
@@ -284,10 +322,10 @@ class SSAConverter:
 
         if op == "select":
             _, dest_addr, cond_addr, a_addr, b_addr = args
-            cond_vreg = self._resolve_scalar_read(cond_addr)
-            a_vreg = self._resolve_scalar_read(a_addr)
-            b_vreg = self._resolve_scalar_read(b_addr)
-            dest_vreg = self._new_vreg(is_vector=False, physical_base=dest_addr)
+            cond_vreg, cond_offset = self._resolve_scalar_read_with_offset(cond_addr)
+            a_vreg, a_offset = self._resolve_scalar_read_with_offset(a_addr)
+            b_vreg, b_offset = self._resolve_scalar_read_with_offset(b_addr)
+            dest_vreg = self._new_vreg(is_vector=False)
             self._record_scalar_write(dest_addr, dest_vreg)
 
             uses = self._unique_vregs([cond_vreg, a_vreg, b_vreg])
@@ -296,7 +334,7 @@ class SSAConverter:
                 engine="flow",
                 op=op,
                 dest=dest_vreg,
-                operands=[cond_vreg, a_vreg, b_vreg],
+                operand_vregs={2: (cond_vreg, cond_offset), 3: (a_vreg, a_offset), 4: (b_vreg, b_offset)},
                 original_args=args,
                 uses=uses,
             )
@@ -306,7 +344,7 @@ class SSAConverter:
             cond_vregs = self._resolve_vector_read(cond_addr)
             a_vregs = self._resolve_vector_read(a_addr)
             b_vregs = self._resolve_vector_read(b_addr)
-            dest_vreg = self._new_vreg(is_vector=True, physical_base=dest_addr)
+            dest_vreg = self._new_vreg(is_vector=True)
             self._record_vector_write(dest_addr, dest_vreg)
 
             uses = self._unique_vregs(cond_vregs + a_vregs + b_vregs)
@@ -315,35 +353,39 @@ class SSAConverter:
                 engine="flow",
                 op=op,
                 dest=dest_vreg,
-                operands=[cond_vregs, a_vregs, b_vregs],
+                operand_vregs={
+                    2: cond_vregs,  # Always list for vector operands
+                    3: a_vregs,
+                    4: b_vregs,
+                },
                 original_args=args,
                 uses=uses,
             )
 
         elif op == "add_imm":
             _, dest_addr, a_addr, imm = args
-            a_vreg = self._resolve_scalar_read(a_addr)
-            dest_vreg = self._new_vreg(is_vector=False, physical_base=dest_addr)
+            a_vreg, a_offset = self._resolve_scalar_read_with_offset(a_addr)
+            dest_vreg = self._new_vreg(is_vector=False)
             self._record_scalar_write(dest_addr, dest_vreg)
 
             return IRNode(
                 engine="flow",
                 op=op,
                 dest=dest_vreg,
-                operands=[a_vreg, imm],
+                operand_vregs={2: (a_vreg, a_offset)},  # position 3 is immediate
                 original_args=args,
                 uses=[a_vreg],
             )
 
         elif op == "trace_write":
             _, val_addr = args
-            val_vreg = self._resolve_scalar_read(val_addr)
+            val_vreg, val_offset = self._resolve_scalar_read_with_offset(val_addr)
 
             return IRNode(
                 engine="flow",
                 op=op,
                 dest=None,
-                operands=[val_vreg],
+                operand_vregs={1: (val_vreg, val_offset)},
                 original_args=args,
                 uses=[val_vreg],
             )
@@ -353,21 +395,21 @@ class SSAConverter:
                 engine="flow",
                 op=op,
                 dest=None,
-                operands=[],
+                operand_vregs={},
                 original_args=args,
                 uses=[],
             )
 
         elif op == "coreid":
             _, dest_addr = args
-            dest_vreg = self._new_vreg(is_vector=False, physical_base=dest_addr)
+            dest_vreg = self._new_vreg(is_vector=False)
             self._record_scalar_write(dest_addr, dest_vreg)
 
             return IRNode(
                 engine="flow",
                 op=op,
                 dest=dest_vreg,
-                operands=[],
+                operand_vregs={},
                 original_args=args,
                 uses=[],
             )

@@ -4,8 +4,7 @@
 """
 
 from hypothesis import given, strategies as st, settings
-from ssa_converter import SSAConverter
-from compiler_types import VReg, IRNode
+from compiler import SSAConverter, VReg, IRNode
 from problem import VLEN
 
 
