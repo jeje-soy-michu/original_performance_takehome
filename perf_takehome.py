@@ -139,12 +139,13 @@ class KernelBuilder:
                 body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
                 body.extend(self.build_hash(tmp_val, tmp1, tmp2))
                 # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                # Note: Compiler will drop this if the instruction below is present
-                body.append(("valu", ("%", tmp1, tmp_val, two_const)))
-                body.append(("valu", ("==", tmp1, tmp1, zero_const)))
-                body.append(("flow", ("vselect", tmp2, tmp1, one_const, two_const)))
-                body.append(("valu", ("*", tmp_idx, tmp_idx, two_const)))
-                body.append(("valu", ("+", tmp_idx, tmp_idx, tmp2)))
+                # Rewritten as: idx = 2*idx + 1 + (val & 1)
+                # When val is even: val&1=0, so 1+0=1 ✓
+                # When val is odd:  val&1=1, so 1+1=2 ✓
+                # Uses multiply_add for 2*idx + 1, then adds (val & 1)
+                body.append(("valu", ("&", tmp1, tmp_val, one_const)))  # tmp1 = val & 1
+                body.append(("valu", ("multiply_add", tmp_idx, tmp_idx, two_const, one_const)))  # tmp_idx = 2*idx + 1
+                body.append(("valu", ("+", tmp_idx, tmp_idx, tmp1)))  # tmp_idx = tmp_idx + (val & 1)
 
                 # Optimization: we know at compile time when wrapping happens!
                 # At round R, we're at level (R % (forest_height + 1))
