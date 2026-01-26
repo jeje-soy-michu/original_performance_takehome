@@ -165,26 +165,23 @@ class KernelBuilder:
                 effective_round = round % (forest_height + 1)
 
                 if effective_round == 0:
-                    # Round 0: All indices are 0, use pre-broadcast vector
-                    body.append(("valu", ("+", tmp_node_val, preload_vec_0, zero_const)))
+                    # Round 0: All indices are 0, XOR directly with preloaded vector
+                    body.append(("valu", ("^", tmp_val, tmp_val, preload_vec_0)))
                 elif effective_round == 1:
                     # Round 1: Indices can only be 1 or 2
                     # Use pre-broadcast vectors with vselect
-                    # When idx=1: idx&1=1 (nonzero) -> pick a (value[1])
-                    # When idx=2: idx&1=0 -> pick b (value[2])
                     body.append(("valu", ("&", tmp2, tmp_idx, one_const)))  # tmp2 = idx & 1
                     body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec_1, preload_vec_2)))
+                    body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
                 elif effective_round == 2:
                     # Round 2: Indices can only be 3, 4, 5, or 6
-                    # Tree: 3,4 are children of 1; 5,6 are children of 2
-                    # idx & 1 selects within pair: 3 vs 4 (1 vs 0), 5 vs 6 (1 vs 0)
-                    # (idx - 3) & 2 selects which pair: 0 for {3,4}, 2 for {5,6}
                     body.append(("valu", ("&", tmp2, tmp_idx, one_const)))  # tmp2 = idx & 1
                     body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec_3, preload_vec_4)))  # 3 or 4
                     body.append(("flow", ("vselect", tmp3, tmp2, preload_vec_5, preload_vec_6)))  # 5 or 6
                     body.append(("valu", ("+", tmp2, tmp_idx, self.scratch_const(-3 & 0xFFFFFFFF))))  # tmp2 = idx - 3
                     body.append(("valu", ("&", tmp2, tmp2, two_const)))  # tmp2 = (idx - 3) & 2
                     body.append(("flow", ("vselect", tmp_node_val, tmp2, tmp3, tmp_node_val)))  # final
+                    body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
                 else:
                     # Other rounds: Use scatter-gather
                     body.append(
@@ -192,8 +189,8 @@ class KernelBuilder:
                     )
                     for j in range(VLEN):
                         body.append(("load", ("load", tmp_node_val + j, tmp_node_val + j)))
-                # val = myhash(val ^ node_val)
-                body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
+                    body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
+                # val = myhash(val)
                 body.extend(self.build_hash(tmp_val, tmp1, tmp2))
                 # idx = 2*idx + (1 if val % 2 == 0 else 2)
                 # Rewritten as: idx = 2*idx + 1 + (val & 1)
