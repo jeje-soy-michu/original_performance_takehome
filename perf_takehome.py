@@ -129,6 +129,29 @@ class KernelBuilder:
         vec_n_nodes = self.alloc_scratch("vec_n_nodes", length=VLEN)
         self.ops.append(("valu", ("vbroadcast", vec_n_nodes, self.scratch["n_nodes"])))
 
+        # Preload forest_values[0..7] as vectors (broadcast once at start)
+        # This trades scratch space for VALU cycles in the loop
+        preload_base = self.alloc_scratch("preload_base", length=VLEN)
+        self.ops.append(("load", ("vload", preload_base, self.scratch["forest_values_p"])))
+
+        # Pre-broadcast values 0, 1, 2 for rounds 0 and 1
+        preload_vec_0 = self.alloc_scratch("preload_vec_0", length=VLEN)
+        preload_vec_1 = self.alloc_scratch("preload_vec_1", length=VLEN)
+        preload_vec_2 = self.alloc_scratch("preload_vec_2", length=VLEN)
+        self.ops.append(("valu", ("vbroadcast", preload_vec_0, preload_base + 0)))
+        self.ops.append(("valu", ("vbroadcast", preload_vec_1, preload_base + 1)))
+        self.ops.append(("valu", ("vbroadcast", preload_vec_2, preload_base + 2)))
+
+        # Pre-broadcast values 3, 4, 5, 6 for round 2
+        preload_vec_3 = self.alloc_scratch("preload_vec_3", length=VLEN)
+        preload_vec_4 = self.alloc_scratch("preload_vec_4", length=VLEN)
+        preload_vec_5 = self.alloc_scratch("preload_vec_5", length=VLEN)
+        preload_vec_6 = self.alloc_scratch("preload_vec_6", length=VLEN)
+        self.ops.append(("valu", ("vbroadcast", preload_vec_3, preload_base + 3)))
+        self.ops.append(("valu", ("vbroadcast", preload_vec_4, preload_base + 4)))
+        self.ops.append(("valu", ("vbroadcast", preload_vec_5, preload_base + 5)))
+        self.ops.append(("valu", ("vbroadcast", preload_vec_6, preload_base + 6)))
+
         for i in range(batch_size // VLEN):
             batch_i = self.scratch_const(i * VLEN)
             # idx = mem[inp_indices_p + i]
@@ -138,20 +161,42 @@ class KernelBuilder:
             body.append(("alu", ("+", tmp_val, self.scratch["inp_values_p"], batch_i)))
             body.append(("load", ("vload", tmp_val, tmp_val)))
             for round in range(rounds):
-                # node_val = mem[forest_values_p + idx]
-                body.append(
-                    ("valu", ("+", tmp_node_val, vec_forest_values_p, tmp_idx))
-                )
-                for i in range(VLEN):
-                    body.append(("load", ("load", tmp_node_val + i, tmp_node_val + i)))
+                # Compute effective round (accounting for wrap-around)
+                effective_round = round % (forest_height + 1)
+
+                if effective_round == 0:
+                    # Round 0: All indices are 0, use pre-broadcast vector
+                    body.append(("valu", ("+", tmp_node_val, preload_vec_0, zero_const)))
+                elif effective_round == 1:
+                    # Round 1: Indices can only be 1 or 2
+                    # Use pre-broadcast vectors with vselect
+                    # When idx=1: idx&1=1 (nonzero) -> pick a (value[1])
+                    # When idx=2: idx&1=0 -> pick b (value[2])
+                    body.append(("valu", ("&", tmp2, tmp_idx, one_const)))  # tmp2 = idx & 1
+                    body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec_1, preload_vec_2)))
+                elif effective_round == 2:
+                    # Round 2: Indices can only be 3, 4, 5, or 6
+                    # Tree: 3,4 are children of 1; 5,6 are children of 2
+                    # idx & 1 selects within pair: 3 vs 4 (1 vs 0), 5 vs 6 (1 vs 0)
+                    # (idx - 3) & 2 selects which pair: 0 for {3,4}, 2 for {5,6}
+                    body.append(("valu", ("&", tmp2, tmp_idx, one_const)))  # tmp2 = idx & 1
+                    body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec_3, preload_vec_4)))  # 3 or 4
+                    body.append(("flow", ("vselect", tmp3, tmp2, preload_vec_5, preload_vec_6)))  # 5 or 6
+                    body.append(("valu", ("+", tmp2, tmp_idx, self.scratch_const(-3 & 0xFFFFFFFF))))  # tmp2 = idx - 3
+                    body.append(("valu", ("&", tmp2, tmp2, two_const)))  # tmp2 = (idx - 3) & 2
+                    body.append(("flow", ("vselect", tmp_node_val, tmp2, tmp3, tmp_node_val)))  # final
+                else:
+                    # Other rounds: Use scatter-gather
+                    body.append(
+                        ("valu", ("+", tmp_node_val, vec_forest_values_p, tmp_idx))
+                    )
+                    for j in range(VLEN):
+                        body.append(("load", ("load", tmp_node_val + j, tmp_node_val + j)))
                 # val = myhash(val ^ node_val)
                 body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
                 body.extend(self.build_hash(tmp_val, tmp1, tmp2))
                 # idx = 2*idx + (1 if val % 2 == 0 else 2)
                 # Rewritten as: idx = 2*idx + 1 + (val & 1)
-                # When val is even: val&1=0, so 1+0=1 ✓
-                # When val is odd:  val&1=1, so 1+1=2 ✓
-                # Uses multiply_add for 2*idx + 1, then adds (val & 1)
                 body.append(("valu", ("&", tmp1, tmp_val, one_const)))  # tmp1 = val & 1
                 body.append(("valu", ("multiply_add", tmp_idx, tmp_idx, two_const, one_const)))  # tmp_idx = 2*idx + 1
                 body.append(("valu", ("+", tmp_idx, tmp_idx, tmp1)))  # tmp_idx = tmp_idx + (val & 1)
