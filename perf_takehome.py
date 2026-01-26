@@ -152,14 +152,18 @@ class KernelBuilder:
         self.ops.append(("valu", ("vbroadcast", preload_vec_5, preload_base + 5)))
         self.ops.append(("valu", ("vbroadcast", preload_vec_6, preload_base + 6)))
 
+        addr_indices = self.alloc_scratch("addr_indices", length=1)
+        addr_values = self.alloc_scratch("addr_values", length=1)
+
         for i in range(batch_size // VLEN):
             batch_i = self.scratch_const(i * VLEN)
+            # Cache addresses: inp_indices_p + batch_i and inp_values_p + batch_i
+            body.append(("alu", ("+", addr_indices, self.scratch["inp_indices_p"], batch_i)))
+            body.append(("alu", ("+", addr_values, self.scratch["inp_values_p"], batch_i)))
             # idx = mem[inp_indices_p + i]
-            body.append(("alu", ("+", tmp_idx, self.scratch["inp_indices_p"], batch_i)))
-            body.append(("load", ("vload", tmp_idx, tmp_idx)))
+            body.append(("load", ("vload", tmp_idx, addr_indices)))
             # val = mem[inp_values_p + i]
-            body.append(("alu", ("+", tmp_val, self.scratch["inp_values_p"], batch_i)))
-            body.append(("load", ("vload", tmp_val, tmp_val)))
+            body.append(("load", ("vload", tmp_val, addr_values)))
             for round in range(rounds):
                 # Compute effective round (accounting for wrap-around)
                 effective_round = round % (forest_height + 1)
@@ -204,12 +208,10 @@ class KernelBuilder:
                 if round % (forest_height + 1) == forest_height:
                     # idx = 0 if idx >= n_nodes else idx
                     body.append(("valu", ("+", tmp_idx, zero_const, zero_const)))
-            # mem[inp_indices_p + i] = idx
-            body.append(("alu", ("+", tmp1, self.scratch["inp_values_p"], batch_i)))
-            body.append(("store", ("vstore", tmp1, tmp_val)))
-            # mem[inp_values_p + i] = val
-            body.append(("alu", ("+", tmp1, self.scratch["inp_indices_p"], batch_i)))
-            body.append(("store", ("vstore", tmp1, tmp_idx)))
+            # mem[inp_values_p + i] = val (using cached address)
+            body.append(("store", ("vstore", addr_values, tmp_val)))
+            # mem[inp_indices_p + i] = idx (using cached address)
+            body.append(("store", ("vstore", addr_indices, tmp_idx)))
 
         self.ops.extend(body)
         self.instrs = IRCompiler.compile(self.ops)
