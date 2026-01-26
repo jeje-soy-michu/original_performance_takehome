@@ -73,9 +73,18 @@ class KernelBuilder:
         slots = []
 
         for op1, val1, op2, op3, val3 in HASH_STAGES:
-            slots.append(("valu", (op1, tmp1, val_hash_addr, self.scratch_const(val1))))
-            slots.append(("valu", (op3, tmp2, val_hash_addr, self.scratch_const(val3))))
-            slots.append(("valu", (op2, val_hash_addr, tmp1, tmp2)))
+            # Optimization: For stages where op2="+" and op3="<<":
+            # (val + const1) + (val << shift) = val * (1 + 2^shift) + const1
+            # This can be done with a single multiply_add instruction
+            if op2 == "+" and op3 == "<<":
+                multiplier = 1 + (1 << val3)
+                slots.append(("valu", ("multiply_add", val_hash_addr, val_hash_addr,
+                              self.scratch_const(multiplier), self.scratch_const(val1))))
+            else:
+                # Original 3-op sequence for XOR stages
+                slots.append(("valu", (op1, tmp1, val_hash_addr, self.scratch_const(val1))))
+                slots.append(("valu", (op3, tmp2, val_hash_addr, self.scratch_const(val3))))
+                slots.append(("valu", (op2, val_hash_addr, tmp1, tmp2)))
 
         return slots
 
