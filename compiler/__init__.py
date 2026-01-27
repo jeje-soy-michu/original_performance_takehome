@@ -68,6 +68,9 @@ from .scheduler import (
     schedule,
     AllocationState,
     AllocationError,
+    OperationStats,
+    EngineStats,
+    ScheduleStats,
     _compute_last_use_idx,
     _find_coalesced_groups,
     _find_coalesced_scalars,
@@ -77,6 +80,7 @@ from .scheduler import (
     _allocate_vreg,
     _rewrite_instruction,
     _can_pack,
+    _collect_schedule_stats,
 )
 
 # =============================================================================
@@ -182,6 +186,11 @@ __all__ = [
     "schedule",
     "AllocationState",
     "AllocationError",
+    # Stats classes
+    "OperationStats",
+    "EngineStats",
+    "ScheduleStats",
+    "_collect_schedule_stats",
     # B&B scheduler
     "bb_schedule",
     "BBScheduler",

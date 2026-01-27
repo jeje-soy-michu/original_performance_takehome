@@ -8,12 +8,95 @@ This module handles the core compilation steps after SSA conversion:
 """
 
 import heapq
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from problem import SLOT_LIMITS, VLEN, SCRATCH_SIZE
 from .types import VReg, IRNode, DepNode
 
 IR_DUMP_DIR = Path("ir_dumps")
+
+
+@dataclass
+class OperationStats:
+    """Statistics for a specific operation (engine.op combination)."""
+    count: int = 0
+    total_latency_contribution: int = 0  # Sum of cycles where this op appears
+    first_cycle: int = -1
+    last_cycle: int = -1
+    cycles_used: list[int] = field(default_factory=list)
+
+    @property
+    def span(self) -> int:
+        """Number of cycles from first to last occurrence."""
+        if self.first_cycle < 0:
+            return 0
+        return self.last_cycle - self.first_cycle + 1
+
+    @property
+    def density(self) -> float:
+        """How densely packed the operations are (count / span)."""
+        if self.span == 0:
+            return 0.0
+        return self.count / self.span
+
+
+@dataclass
+class EngineStats:
+    """Statistics for an engine."""
+    total_slots_used: int = 0
+    total_cycles_active: int = 0
+    slot_limit: int = 0
+    operations: dict[str, OperationStats] = field(default_factory=dict)
+
+    @property
+    def utilization(self) -> float:
+        """Average slot utilization when active."""
+        if self.total_cycles_active == 0:
+            return 0.0
+        return self.total_slots_used / (self.total_cycles_active * self.slot_limit)
+
+    @property
+    def theoretical_min_cycles(self) -> int:
+        """Minimum cycles needed if perfectly packed."""
+        if self.slot_limit == 0:
+            return 0
+        return (self.total_slots_used + self.slot_limit - 1) // self.slot_limit
+
+
+@dataclass
+class ScheduleStats:
+    """Comprehensive statistics for a schedule."""
+    total_cycles: int = 0
+    total_instructions: int = 0
+    engines: dict[str, EngineStats] = field(default_factory=dict)
+
+    # Critical path analysis
+    critical_path_length: int = 0
+    critical_path_ops: list[str] = field(default_factory=list)
+
+    # Bottleneck analysis
+    bottleneck_engine: str = ""
+    bottleneck_reason: str = ""
+
+    def compute_bottlenecks(self) -> None:
+        """Analyze and identify bottlenecks."""
+        max_theoretical = 0
+        bottleneck = ""
+
+        for engine, stats in self.engines.items():
+            theoretical = stats.theoretical_min_cycles
+            if theoretical > max_theoretical:
+                max_theoretical = theoretical
+                bottleneck = engine
+
+        self.bottleneck_engine = bottleneck
+        if bottleneck:
+            eng_stats = self.engines[bottleneck]
+            self.bottleneck_reason = (
+                f"{eng_stats.total_slots_used} ops / {eng_stats.slot_limit} slots = "
+                f"{eng_stats.theoretical_min_cycles} min cycles"
+            )
 
 
 class AllocationError(Exception):
@@ -468,7 +551,7 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict]:
             bundles[cycle][engine].append(new_args)
 
     if debug:
-        _dump_schedule(bundles)
+        _dump_schedule(bundles, dep_nodes)
         _dump_allocation(state)
 
     return bundles
@@ -505,10 +588,193 @@ def _dump_dce(before: int, after: int) -> None:
         f.write(f"Removed: {before - after}\n")
 
 
-def _dump_schedule(bundles: list[dict]) -> None:
+def _collect_schedule_stats(bundles: list[dict], dep_nodes: list[DepNode]) -> ScheduleStats:
+    """Collect comprehensive statistics from the schedule."""
+    stats = ScheduleStats(total_cycles=len(bundles))
+
+    # Initialize engine stats
+    for engine, limit in SLOT_LIMITS.items():
+        if engine != "debug":
+            stats.engines[engine] = EngineStats(slot_limit=limit)
+
+    # Collect per-cycle stats
+    for cycle, bundle in enumerate(bundles):
+        for engine, slots in bundle.items():
+            if engine == "debug":
+                continue
+
+            eng_stats = stats.engines[engine]
+            eng_stats.total_slots_used += len(slots)
+            eng_stats.total_cycles_active += 1
+
+            for slot in slots:
+                stats.total_instructions += 1
+                op = slot[0] if slot else "unknown"
+
+                if op not in eng_stats.operations:
+                    eng_stats.operations[op] = OperationStats()
+
+                op_stats = eng_stats.operations[op]
+                op_stats.count += 1
+                op_stats.cycles_used.append(cycle)
+
+                if op_stats.first_cycle < 0:
+                    op_stats.first_cycle = cycle
+                op_stats.last_cycle = cycle
+
+    # Compute bottlenecks
+    stats.compute_bottlenecks()
+
+    return stats
+
+
+def _dump_schedule(bundles: list[dict], dep_nodes: list[DepNode] = None) -> None:
     IR_DUMP_DIR.mkdir(exist_ok=True)
+
+    # Collect stats
+    stats = _collect_schedule_stats(bundles, dep_nodes)
+
     with open(IR_DUMP_DIR / "04_schedule.txt", "w") as f:
-        f.write(f"# Schedule: {len(bundles)} cycles\n\n")
+        # Header with summary
+        f.write("=" * 70 + "\n")
+        f.write("SCHEDULE SUMMARY\n")
+        f.write("=" * 70 + "\n\n")
+        f.write(f"Total Cycles: {stats.total_cycles}\n")
+        f.write(f"Total Instructions: {stats.total_instructions}\n")
+        f.write(f"IPC (Instructions Per Cycle): {stats.total_instructions / max(1, stats.total_cycles):.2f}\n\n")
+
+        # Bottleneck analysis
+        f.write("-" * 70 + "\n")
+        f.write("BOTTLENECK ANALYSIS\n")
+        f.write("-" * 70 + "\n")
+        if stats.bottleneck_engine:
+            f.write(f"Primary Bottleneck: {stats.bottleneck_engine.upper()}\n")
+            f.write(f"Reason: {stats.bottleneck_reason}\n")
+        f.write("\n")
+
+        # Engine-level stats
+        f.write("-" * 70 + "\n")
+        f.write("ENGINE STATISTICS\n")
+        f.write("-" * 70 + "\n")
+        f.write(f"{'Engine':<10} {'Slots':<8} {'Limit':<8} {'Min Cyc':<10} {'Active':<10} {'Util%':<10}\n")
+        f.write("-" * 70 + "\n")
+
+        for engine in ["alu", "valu", "load", "store", "flow"]:
+            if engine in stats.engines:
+                eng = stats.engines[engine]
+                util_pct = eng.utilization * 100
+                f.write(f"{engine:<10} {eng.total_slots_used:<8} {eng.slot_limit:<8} "
+                       f"{eng.theoretical_min_cycles:<10} {eng.total_cycles_active:<10} {util_pct:<10.1f}\n")
+        f.write("\n")
+
+        # Operation-level stats (the key enhancement)
+        f.write("-" * 70 + "\n")
+        f.write("OPERATION-LEVEL STATISTICS\n")
+        f.write("-" * 70 + "\n")
+        f.write(f"{'Engine.Op':<25} {'Count':<8} {'First':<8} {'Last':<8} {'Span':<8} {'Density':<10}\n")
+        f.write("-" * 70 + "\n")
+
+        # Sort by count descending to show most frequent ops first
+        all_ops = []
+        for engine, eng_stats in stats.engines.items():
+            for op, op_stats in eng_stats.operations.items():
+                all_ops.append((engine, op, op_stats))
+
+        all_ops.sort(key=lambda x: x[2].count, reverse=True)
+
+        for engine, op, op_stats in all_ops:
+            op_name = f"{engine}.{op}"
+            density_str = f"{op_stats.density:.2f}"
+            f.write(f"{op_name:<25} {op_stats.count:<8} {op_stats.first_cycle:<8} "
+                   f"{op_stats.last_cycle:<8} {op_stats.span:<8} {density_str:<10}\n")
+
+        # Highlight potential bottleneck operations
+        f.write("\n")
+        f.write("-" * 70 + "\n")
+        f.write("POTENTIAL BOTTLENECK OPERATIONS (ALU.multiply_add, LOAD.load)\n")
+        f.write("-" * 70 + "\n")
+
+        # Check for ALU multiply_add (actually in valu)
+        for engine in ["valu", "alu"]:
+            if engine in stats.engines:
+                eng = stats.engines[engine]
+                if "multiply_add" in eng.operations:
+                    op_stats = eng.operations["multiply_add"]
+                    min_cycles = (op_stats.count + eng.slot_limit - 1) // eng.slot_limit
+                    f.write(f"\n{engine.upper()}.multiply_add:\n")
+                    f.write(f"  Count: {op_stats.count}\n")
+                    f.write(f"  Slot Limit: {eng.slot_limit}\n")
+                    f.write(f"  Theoretical Min Cycles: {min_cycles}\n")
+                    f.write(f"  Actual Span: {op_stats.span} cycles\n")
+                    f.write(f"  Efficiency: {min_cycles / max(1, op_stats.span) * 100:.1f}%\n")
+
+        # Check for LOAD.load
+        if "load" in stats.engines:
+            eng = stats.engines["load"]
+            if "load" in eng.operations:
+                op_stats = eng.operations["load"]
+                min_cycles = (op_stats.count + eng.slot_limit - 1) // eng.slot_limit
+                f.write(f"\nLOAD.load:\n")
+                f.write(f"  Count: {op_stats.count}\n")
+                f.write(f"  Slot Limit: {eng.slot_limit}\n")
+                f.write(f"  Theoretical Min Cycles: {min_cycles}\n")
+                f.write(f"  Actual Span: {op_stats.span} cycles\n")
+                f.write(f"  Efficiency: {min_cycles / max(1, op_stats.span) * 100:.1f}%\n")
+
+            if "vload" in eng.operations:
+                op_stats = eng.operations["vload"]
+                min_cycles = (op_stats.count + eng.slot_limit - 1) // eng.slot_limit
+                f.write(f"\nLOAD.vload:\n")
+                f.write(f"  Count: {op_stats.count}\n")
+                f.write(f"  Slot Limit: {eng.slot_limit}\n")
+                f.write(f"  Theoretical Min Cycles: {min_cycles}\n")
+                f.write(f"  Actual Span: {op_stats.span} cycles\n")
+                f.write(f"  Efficiency: {min_cycles / max(1, op_stats.span) * 100:.1f}%\n")
+
+        # Cycle distribution for key operations
+        f.write("\n")
+        f.write("-" * 70 + "\n")
+        f.write("CYCLE DISTRIBUTION FOR KEY OPERATIONS\n")
+        f.write("-" * 70 + "\n")
+
+        key_ops = [
+            ("valu", "multiply_add"),
+            ("load", "load"),
+            ("load", "vload"),
+        ]
+
+        for engine, op in key_ops:
+            if engine in stats.engines and op in stats.engines[engine].operations:
+                op_stats = stats.engines[engine].operations[op]
+                f.write(f"\n{engine.upper()}.{op} cycle histogram:\n")
+
+                # Create histogram buckets (10 buckets)
+                if op_stats.cycles_used:
+                    min_c = min(op_stats.cycles_used)
+                    max_c = max(op_stats.cycles_used)
+                    bucket_size = max(1, (max_c - min_c + 1) // 10)
+                    buckets = defaultdict(int)
+
+                    for c in op_stats.cycles_used:
+                        bucket = (c - min_c) // bucket_size
+                        buckets[bucket] += 1
+
+                    max_count = max(buckets.values()) if buckets else 1
+
+                    for i in range(min(10, len(buckets) + 1)):
+                        start = min_c + i * bucket_size
+                        end = min(start + bucket_size - 1, max_c)
+                        count = buckets.get(i, 0)
+                        bar_len = int(40 * count / max_count)
+                        bar = "█" * bar_len
+                        f.write(f"  [{start:4d}-{end:4d}]: {count:4d} {bar}\n")
+
+        # Detailed schedule
+        f.write("\n")
+        f.write("=" * 70 + "\n")
+        f.write("DETAILED SCHEDULE\n")
+        f.write("=" * 70 + "\n\n")
+
         for cycle, bundle in enumerate(bundles):
             f.write(f"Cycle {cycle}:\n")
             for engine, slots in bundle.items():
@@ -518,11 +784,55 @@ def _dump_schedule(bundles: list[dict]) -> None:
 
 
 def _dump_allocation(state: AllocationState) -> None:
-    """Write allocation debug info to file."""
+    """Write allocation debug info to file with enhanced summary."""
     IR_DUMP_DIR.mkdir(exist_ok=True)
     with open(IR_DUMP_DIR / "05_allocation.txt", "w") as f:
-        f.write("# Register Allocation\n\n")
-        f.write("VReg Assignments:\n")
+        # Summary header
+        f.write("=" * 70 + "\n")
+        f.write("REGISTER ALLOCATION SUMMARY\n")
+        f.write("=" * 70 + "\n\n")
+
+        # Count scalars and vectors
+        scalar_count = sum(1 for v in state.vreg_to_phys if not v.is_vector)
+        vector_count = sum(1 for v in state.vreg_to_phys if v.is_vector)
+
+        f.write(f"Total VRegs Allocated: {len(state.vreg_to_phys)}\n")
+        f.write(f"  Scalars: {scalar_count}\n")
+        f.write(f"  Vectors: {vector_count}\n\n")
+
+        f.write("-" * 70 + "\n")
+        f.write("PEAK USAGE\n")
+        f.write("-" * 70 + "\n")
+        f.write(f"  Peak Scalars: {state.peak_scalars} addresses\n")
+        f.write(f"  Peak Vectors: {state.peak_vectors} addresses ({state.peak_vectors // VLEN} vectors)\n")
+        total = state.peak_scalars + state.peak_vectors
+        f.write(f"  Total Peak: {total} / {SCRATCH_SIZE} ({100 * total / SCRATCH_SIZE:.1f}%)\n\n")
+
+        # Address range analysis
+        f.write("-" * 70 + "\n")
+        f.write("ADDRESS RANGE ANALYSIS\n")
+        f.write("-" * 70 + "\n")
+
+        scalar_addrs = [addr for v, addr in state.vreg_to_phys.items() if not v.is_vector]
+        vector_addrs = [addr for v, addr in state.vreg_to_phys.items() if v.is_vector]
+
+        if scalar_addrs:
+            f.write(f"  Scalar Address Range: {min(scalar_addrs)} - {max(scalar_addrs)}\n")
+        if vector_addrs:
+            f.write(f"  Vector Address Range: {min(vector_addrs)} - {max(vector_addrs) + VLEN - 1}\n")
+
+        # Reuse statistics
+        if state.reuse_events:
+            reuse_count = sum(1 for e in state.reuse_events if "reused" in e[1])
+            free_count = sum(1 for e in state.reuse_events if "freed" in e[1])
+            f.write(f"\n  Address Reuse Events: {reuse_count}\n")
+            f.write(f"  Address Free Events: {free_count}\n")
+
+        f.write("\n")
+        f.write("=" * 70 + "\n")
+        f.write("DETAILED VREG ASSIGNMENTS\n")
+        f.write("=" * 70 + "\n\n")
+
         for vreg, addr in sorted(state.vreg_to_phys.items(), key=lambda x: x[0].id):
             kind = "vector" if vreg.is_vector else "scalar"
             if vreg.is_vector:
@@ -530,14 +840,11 @@ def _dump_allocation(state: AllocationState) -> None:
             else:
                 f.write(f"  v{vreg.id} ({kind}) → addr {addr}\n")
 
-        f.write(f"\nPeak Usage:\n")
-        f.write(f"  Scalars: {state.peak_scalars} addresses\n")
-        f.write(f"  Vectors: {state.peak_vectors} addresses ({state.peak_vectors // VLEN} vectors)\n")
-        total = state.peak_scalars + state.peak_vectors
-        f.write(f"  Total: {total} / {SCRATCH_SIZE} ({100 * total / SCRATCH_SIZE:.1f}%)\n")
-
         if state.reuse_events:
-            f.write(f"\nReuse Events:\n")
+            f.write(f"\n")
+            f.write("=" * 70 + "\n")
+            f.write("REUSE EVENTS LOG\n")
+            f.write("=" * 70 + "\n\n")
             for idx, event_type, addr, vreg in state.reuse_events:
                 if vreg:
                     f.write(f"  idx {idx}: {event_type} addr {addr} (v{vreg.id})\n")
