@@ -142,6 +142,10 @@ class SearchState:
     depth_counts: dict[int, int] = field(default_factory=dict)
     max_unscheduled_depth: int = -1
 
+    # VALU-to-ALU expansion tracking
+    # Maps instruction index -> list of (cycle, lane) for each of the 8 ALU ops
+    expanded_to_alu: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+
     # Reference to graph info for incremental updates (set via init_incremental)
     _engines: list[str] | None = field(default=None, repr=False)
     _depths: list[int] | None = field(default=None, repr=False)
@@ -262,3 +266,97 @@ class SearchState:
             return 0
         max_pred_cycle = max(self.cycle_of[pred] for pred in predecessors)
         return max_pred_cycle + 1
+
+    def schedule_as_alu_expansion(
+        self, idx: int, alu_schedule: list[tuple[int, int]], original_engine: str
+    ) -> None:
+        """Schedule a VALU instruction as 8 ALU ops.
+
+        Args:
+            idx: Instruction index
+            alu_schedule: List of (cycle, lane) tuples for each ALU op
+            original_engine: The original engine type (should be "valu")
+        """
+        # Track the expansion
+        self.expanded_to_alu[idx] = alu_schedule
+
+        # Add idx to scheduled set
+        self.scheduled.add(idx)
+
+        # The "completion cycle" is the last ALU op's cycle
+        completion_cycle = max(c for c, _ in alu_schedule)
+        self.cycle_of[idx] = completion_cycle
+
+        # Update slots_used for each ALU op
+        for cycle, lane in alu_schedule:
+            if cycle not in self.slots_used:
+                self.slots_used[cycle] = {}
+            if "alu" not in self.slots_used[cycle]:
+                self.slots_used[cycle]["alu"] = 0
+            self.slots_used[cycle]["alu"] += 1
+
+        # Remove idx from ready set
+        self.ready.discard(idx)
+
+        # Update max_cycle
+        if completion_cycle + 1 > self.max_cycle:
+            self.max_cycle = completion_cycle + 1
+
+        # Update incremental tracking
+        if self._engines is not None:
+            # Decrement the original engine count (valu)
+            self.remaining_by_engine[original_engine] -= 1
+
+        if self._depths is not None:
+            depth = self._depths[idx]
+            self.depth_counts[depth] -= 1
+            if self.depth_counts[depth] == 0:
+                del self.depth_counts[depth]
+                if depth == self.max_unscheduled_depth:
+                    if self.depth_counts:
+                        self.max_unscheduled_depth = max(self.depth_counts.keys())
+                    else:
+                        self.max_unscheduled_depth = -1
+
+    def unschedule_alu_expansion(self, idx: int, original_engine: str) -> None:
+        """Remove an ALU-expanded instruction from schedule."""
+        if idx not in self.expanded_to_alu:
+            return
+
+        alu_schedule = self.expanded_to_alu[idx]
+
+        # Remove from scheduled set
+        self.scheduled.discard(idx)
+
+        # Remove cycle_of entry
+        del self.cycle_of[idx]
+
+        # Decrement slots_used for each ALU op
+        for cycle, lane in alu_schedule:
+            self.slots_used[cycle]["alu"] -= 1
+            if self.slots_used[cycle]["alu"] == 0:
+                del self.slots_used[cycle]["alu"]
+            if not self.slots_used[cycle]:
+                del self.slots_used[cycle]
+
+        # Remove expansion tracking
+        del self.expanded_to_alu[idx]
+
+        # Add idx back to ready set
+        self.ready.add(idx)
+
+        # Recalculate max_cycle
+        if not self.cycle_of:
+            self.max_cycle = 0
+        else:
+            self.max_cycle = max(self.cycle_of.values()) + 1
+
+        # Update incremental tracking
+        if self._engines is not None:
+            self.remaining_by_engine[original_engine] += 1
+
+        if self._depths is not None:
+            depth = self._depths[idx]
+            self.depth_counts[depth] = self.depth_counts.get(depth, 0) + 1
+            if depth > self.max_unscheduled_depth:
+                self.max_unscheduled_depth = depth

@@ -12,9 +12,11 @@ This standardized format eliminates type inconsistency and simplifies
 instruction rewriting during register allocation.
 """
 
+import time
 from pathlib import Path
 from problem import VLEN
 from .types import VReg, AddressState, IRNode
+from .scheduler import _record_timing
 
 IR_DUMP_DIR = Path("ir_dumps")
 
@@ -83,6 +85,8 @@ class SSAConverter:
 
     def convert(self, instructions: list[tuple[str, tuple]], debug: bool = False) -> list[IRNode]:
         """Convert physical instructions to IR with virtual registers."""
+        start_time = time.perf_counter()
+
         ir_nodes = []
         for engine, args in instructions:
             node = self._convert_instruction(engine, args)
@@ -91,6 +95,7 @@ class SSAConverter:
         if debug:
             self._dump(ir_nodes)
 
+        _record_timing("ssa_convert", time.perf_counter() - start_time)
         return ir_nodes
 
     def _dump(self, ir_nodes: list[IRNode]) -> None:

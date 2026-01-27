@@ -42,6 +42,7 @@ from .types import DepNode
 from .state import SearchState, SLOT_LIMITS
 from .bounds import BoundCalc, GraphInfo, _build_graph_info
 from .equivalence import EquivalenceClass, EquivalenceCache
+from .scheduler import can_expand_valu_to_alu, EXPANDABLE_VALU_OPS
 
 if TYPE_CHECKING:
     from .scheduler import AllocationState
@@ -55,6 +56,52 @@ VLEN = 8
 
 # Node limit for safety - fall back to best found if we explore too many nodes
 NODE_LIMIT = 1_000_000
+
+
+def _find_earliest_alu_completion_bb(
+    state: SearchState, min_cycle: int, n_ops: int = 8
+) -> tuple[int, list[tuple[int, int]]]:
+    """Find earliest cycle when n_ops ALU operations could complete.
+
+    Returns (completion_cycle, schedule) where schedule is list of (cycle, lane).
+    This version works with SearchState instead of bundles.
+    """
+    alu_limit = SLOT_LIMITS["alu"]
+    schedule = []
+    remaining = n_ops
+    current_cycle = min_cycle
+    lane = 0
+
+    while remaining > 0:
+        current_count = state.slots_used.get(current_cycle, {}).get("alu", 0)
+        available = alu_limit - current_count
+
+        to_schedule = min(remaining, available)
+        for _ in range(to_schedule):
+            schedule.append((current_cycle, lane))
+            lane += 1
+            remaining -= 1
+
+        if remaining > 0:
+            current_cycle += 1
+
+    completion_cycle = max(c for c, _ in schedule) if schedule else min_cycle
+    return completion_cycle, schedule
+
+
+def _find_earliest_valu_slot_bb(state: SearchState, min_cycle: int) -> int:
+    """Find earliest cycle where a VALU slot is available.
+
+    This version works with SearchState instead of bundles.
+    """
+    valu_limit = SLOT_LIMITS["valu"]
+    cycle = min_cycle
+
+    while True:
+        valu_count = state.slots_used.get(cycle, {}).get("valu", 0)
+        if valu_count < valu_limit:
+            return cycle
+        cycle += 1
 
 
 @dataclass
@@ -215,9 +262,23 @@ class BBScheduler:
         self._eq_cache = EquivalenceCache(
             self.graph_info.depths, self.graph_info.engines
         ) if dep_nodes else None
+        # Track which instructions were expanded to ALU in the best solution
+        self._best_expanded_to_alu: dict[int, list[tuple[int, int]]] = {}
+        # Internal timing stats
+        self._timing: dict[str, float] = {
+            "greedy": 0.0,
+            "search": 0.0,
+            "bound_calc": 0.0,
+            "equiv_class": 0.0,
+            "should_branch": 0.0,
+            "schedule_class": 0.0,
+            "backtrack": 0.0,
+        }
 
     def schedule(self) -> ScheduleResult:
         """Find optimal schedule using B&B search."""
+        import time
+
         if not self.dep_nodes:
             return ScheduleResult(
                 cycle_assignments=[],
@@ -227,8 +288,10 @@ class BBScheduler:
             )
 
         # Compute greedy schedule once and cache
+        t0 = time.perf_counter()
         initial_bound, greedy_assignments = self._compute_greedy_schedule()
         self._greedy_assignments = greedy_assignments
+        self._timing["greedy"] = time.perf_counter() - t0
 
         state = SearchState()
         # Initialize incremental tracking for O(1) bound computation
@@ -257,11 +320,15 @@ class BBScheduler:
             nodes_explored=0,
         )
 
+        t0 = time.perf_counter()
         self._search_iterative(state)
+        self._timing["search"] = time.perf_counter() - t0
 
         self.best_solution.nodes_explored = self.nodes_explored
         # Only mark as optimal if we completed the search without hitting NODE_LIMIT
         self.best_solution.is_optimal = (self.nodes_explored <= NODE_LIMIT)
+
+        return self.best_solution
 
         return self.best_solution
 
@@ -290,6 +357,9 @@ class BBScheduler:
             is_optimal=False,
             nodes_explored=self.nodes_explored,
         )
+
+        # Store expansion info for later use in bb_schedule
+        self._best_expanded_to_alu = dict(state.expanded_to_alu)
 
     def _update_ready_after_schedule(
         self, state: SearchState, scheduled_idx: int
@@ -351,8 +421,17 @@ class BBScheduler:
         return False
 
     def _search_iterative(self, initial_state: SearchState) -> None:
-        """Iterative DFS with symmetry breaking via canonical ordering."""
-        stack: list[tuple[list[tuple[int, int, list[int]]], deque[EquivalenceClass]]] = []
+        """Iterative DFS with symmetry breaking via canonical ordering.
+
+        Enhanced to explore VALU-to-ALU expansion as a branching option.
+        """
+        import time
+
+        # Stack entries now include expansion info:
+        # (scheduled_list, remaining_classes, expansion_alternatives)
+        # expansion_alternatives is a list of (idx, "valu") tuples for ops that were
+        # expanded to ALU but could be tried as VALU
+        stack: list[tuple[list[tuple[int, int, list[int], bool]], deque[EquivalenceClass], list[tuple[int, str]]]] = []
         state = initial_state
 
         while True:
@@ -368,31 +447,146 @@ class BBScheduler:
                     if self.best_solution.num_cycles == self.global_lb:
                         return
 
-                if not self._backtrack(stack, state):
+                t0 = time.perf_counter()
+                if not self._backtrack_with_expansion(stack, state):
                     break
+                self._timing["backtrack"] += time.perf_counter() - t0
                 continue
 
+            t0 = time.perf_counter()
             lb = self.bound_calc.lower_bound(state)
+            self._timing["bound_calc"] += time.perf_counter() - t0
+
             if lb >= self.best_solution.num_cycles:
-                if not self._backtrack(stack, state):
+                t0 = time.perf_counter()
+                if not self._backtrack_with_expansion(stack, state):
                     break
+                self._timing["backtrack"] += time.perf_counter() - t0
                 continue
 
+            t0 = time.perf_counter()
             classes = self._eq_cache.get_classes(state.ready)
+            self._timing["equiv_class"] += time.perf_counter() - t0
 
             if not classes:
-                if not self._backtrack(stack, state):
+                t0 = time.perf_counter()
+                if not self._backtrack_with_expansion(stack, state):
                     break
+                self._timing["backtrack"] += time.perf_counter() - t0
                 continue
 
+            t0 = time.perf_counter()
             needs_branching = should_branch(classes, state, self.graph_info)
+            self._timing["should_branch"] += time.perf_counter() - t0
 
-            scheduled_list = self._schedule_class(classes[0], state)
+            # Schedule the first class, considering VALU expansion
+            t0 = time.perf_counter()
+            scheduled_list, expansion_alts = self._schedule_class_with_expansion(
+                classes[0], state
+            )
+            self._timing["schedule_class"] += time.perf_counter() - t0
 
             if needs_branching and len(classes) > 1:
-                stack.append((scheduled_list, deque(classes[1:])))
+                stack.append((scheduled_list, deque(classes[1:]), expansion_alts))
             else:
-                stack.append((scheduled_list, deque()))
+                stack.append((scheduled_list, deque(), expansion_alts))
+
+    def _schedule_class_with_expansion(
+        self,
+        eq_class: EquivalenceClass,
+        state: SearchState,
+    ) -> tuple[list[tuple[int, int, list[int], bool]], list[tuple[int, str]]]:
+        """Schedule all members of an equivalence class, considering VALU expansion.
+
+        Returns:
+            (scheduled_list, expansion_alternatives)
+            - scheduled_list: List of (idx, cycle, newly_ready, was_expanded) tuples
+            - expansion_alternatives: List of (idx, "valu") for ops that were expanded
+              but could be tried as VALU in backtracking
+        """
+        scheduled = []
+        expansion_alts = []
+        engine = eq_class.engine
+
+        for idx in sorted(eq_class.members):
+            dep_node = self.dep_nodes[idx]
+            predecessors = self.graph_info.predecessors[idx]
+            min_cycle = state.earliest_cycle(idx, predecessors)
+
+            # Check if this is an expandable VALU op
+            if engine == "valu" and can_expand_valu_to_alu(dep_node):
+                # Compare VALU vs ALU completion
+                valu_cycle = _find_earliest_valu_slot_bb(state, min_cycle)
+                alu_completion, alu_schedule = _find_earliest_alu_completion_bb(
+                    state, min_cycle, n_ops=8
+                )
+
+                # Expand if ALU completes strictly earlier
+                if alu_completion < valu_cycle:
+                    # Schedule as ALU expansion
+                    state.schedule_as_alu_expansion(idx, alu_schedule, engine)
+                    newly_ready = self._update_ready_after_schedule(state, idx)
+                    scheduled.append((idx, alu_completion, newly_ready, True))
+                    # Record that we could try VALU instead during backtracking
+                    expansion_alts.append((idx, "valu"))
+                    continue
+
+            # Normal scheduling (VALU or non-expandable)
+            cycle = _find_earliest_feasible_cycle(idx, state, self.graph_info)
+            state.schedule_instruction(idx, cycle, engine)
+            newly_ready = self._update_ready_after_schedule(state, idx)
+            scheduled.append((idx, cycle, newly_ready, False))
+
+        return scheduled, expansion_alts
+
+    def _backtrack_with_expansion(
+        self,
+        stack: list[tuple[list[tuple[int, int, list[int], bool]], deque[EquivalenceClass], list[tuple[int, str]]]],
+        state: SearchState,
+    ) -> bool:
+        """Backtrack to find next unexplored branch, handling VALU expansion."""
+        while stack:
+            scheduled_list, remaining_classes, expansion_alts = stack.pop()
+
+            # Unschedule all instructions from this decision point
+            for idx, cycle, newly_ready, was_expanded in reversed(scheduled_list):
+                for succ_idx in newly_ready:
+                    state.ready.discard(succ_idx)
+
+                engine = self.graph_info.engines[idx]
+                if was_expanded:
+                    state.unschedule_alu_expansion(idx, engine)
+                else:
+                    state.unschedule_instruction(idx, engine)
+
+            # First, try expansion alternatives (VALU instead of ALU)
+            while expansion_alts:
+                idx, alt_engine = expansion_alts.pop()
+                # Try scheduling as VALU instead
+                predecessors = self.graph_info.predecessors[idx]
+                min_cycle = state.earliest_cycle(idx, predecessors)
+                cycle = _find_earliest_valu_slot_bb(state, min_cycle)
+
+                state.schedule_instruction(idx, cycle, "valu")
+                newly_ready = self._update_ready_after_schedule(state, idx)
+
+                # Push this single instruction as a new decision point
+                new_scheduled = [(idx, cycle, newly_ready, False)]
+                stack.append((new_scheduled, remaining_classes, expansion_alts))
+                return True
+
+            # Then try remaining equivalence classes
+            while remaining_classes:
+                next_class = remaining_classes.popleft()
+                new_scheduled, new_expansion_alts = self._schedule_class_with_expansion(
+                    next_class, state
+                )
+
+                if new_scheduled:
+                    stack.append((new_scheduled, remaining_classes, new_expansion_alts))
+                    return True
+
+        return False
 
 
 def bb_schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict[str, list[tuple]]]:
@@ -400,7 +594,10 @@ def bb_schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict[str,
 
     This is the main entry point for the B&B scheduler, matching the signature
     of the existing schedule() function in scheduler.py.
+
+    Enhanced to support VALU-to-ALU expansion for optimal scheduling.
     """
+    import time
     from problem import VLEN as PROBLEM_VLEN, Instruction
     from .scheduler import (
         AllocationState,
@@ -408,6 +605,9 @@ def bb_schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict[str,
         _expire_allocations,
         _allocate_vreg,
         _rewrite_instruction,
+        _record_timing,
+        _dump_timing,
+        schedule as greedy_schedule,
     )
 
     IR_DUMP_DIR = Path("ir_dumps")
@@ -415,18 +615,32 @@ def bb_schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict[str,
     if not dep_nodes:
         return []
 
+    start_time = time.perf_counter()
+
     scheduler = BBScheduler(dep_nodes)
     result = scheduler.schedule()
 
+    # Get greedy cycle count for comparison (cached from B&B search)
+    greedy_cycles = scheduler._greedy_assignments
+    if greedy_cycles:
+        greedy_num_cycles = max(greedy_cycles) + 1 if greedy_cycles else 0
+    else:
+        greedy_num_cycles = result.num_cycles
+
+    # If the greedy schedule was optimal, use it directly (it already has VALU expansion)
+    if result.is_optimal and result.nodes_explored == 0:
+        # Reset scheduled_index and run greedy scheduler to get bundles
+        for dn in dep_nodes:
+            dn.scheduled_index = None
+        bundles = greedy_schedule(dep_nodes, debug=debug)
+        _record_timing("bb_schedule", time.perf_counter() - start_time)
+        return bundles
+
+    # Get expansion info from the scheduler
+    expanded_to_alu = scheduler._best_expanded_to_alu
+
     for idx, cycle in enumerate(result.cycle_assignments):
         dep_nodes[idx].scheduled_index = cycle
-
-    nodes_by_cycle: dict[int, list[DepNode]] = {}
-    for idx, dep_node in enumerate(dep_nodes):
-        cycle = result.cycle_assignments[idx]
-        if cycle not in nodes_by_cycle:
-            nodes_by_cycle[cycle] = []
-        nodes_by_cycle[cycle].append(dep_node)
 
     coalesced_scalars = _find_coalesced_scalars(dep_nodes)
 
@@ -447,29 +661,97 @@ def bb_schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict[str,
     state.last_use_cycle = last_use_cycle
     state.coalesced_scalars = coalesced_scalars
 
-    num_cycles = result.num_cycles if result.num_cycles > 0 else (max(nodes_by_cycle.keys()) + 1 if nodes_by_cycle else 0)
-    bundles: list[Instruction] = [{} for _ in range(num_cycles)]
+    # Group ALL dep_nodes by their allocation cycle
+    # For expanded nodes, use the first ALU cycle (when allocation happens)
+    # For non-expanded nodes, use their scheduled cycle
+    nodes_by_cycle: dict[int, list[tuple[int, DepNode, bool]]] = {}  # cycle -> [(idx, node, is_expanded)]
+    for idx, dep_node in enumerate(dep_nodes):
+        if idx in expanded_to_alu:
+            # Expanded nodes: use first ALU cycle for allocation
+            first_cycle = min(c for c, _ in expanded_to_alu[idx])
+            if first_cycle not in nodes_by_cycle:
+                nodes_by_cycle[first_cycle] = []
+            nodes_by_cycle[first_cycle].append((idx, dep_node, True))
+        else:
+            cycle = result.cycle_assignments[idx]
+            if cycle not in nodes_by_cycle:
+                nodes_by_cycle[cycle] = []
+            nodes_by_cycle[cycle].append((idx, dep_node, False))
 
+    # Determine max cycle (including expanded ALU ops)
+    # result.num_cycles is already 1-indexed (count of cycles)
+    # nodes_by_cycle keys are 0-indexed cycle numbers
+    max_cycle_idx = 0
+    if nodes_by_cycle:
+        max_cycle_idx = max(nodes_by_cycle.keys())
+    for alu_schedule in expanded_to_alu.values():
+        if alu_schedule:
+            max_cycle_idx = max(max_cycle_idx, max(c for c, _ in alu_schedule))
+
+    # Create bundles for cycles 0 to max_cycle_idx (inclusive)
+    bundles: list[Instruction] = [{} for _ in range(max_cycle_idx + 1)]
+
+    # Process all nodes in cycle order
     for cycle in sorted(nodes_by_cycle.keys()):
         _expire_allocations(state, cycle)
 
-        for dep_node in nodes_by_cycle[cycle]:
-            for vreg in dep_node.ir_node.uses:
+        for idx, dep_node, is_expanded in nodes_by_cycle[cycle]:
+            ir = dep_node.ir_node
+
+            # Allocate all source VRegs first
+            for vreg in ir.uses:
                 _allocate_vreg(state, vreg, cycle)
 
-            if dep_node.ir_node.dest:
-                _allocate_vreg(state, dep_node.ir_node.dest, cycle)
+            # Then allocate destination VReg (if any)
+            if ir.dest:
+                _allocate_vreg(state, ir.dest, cycle)
 
-            new_args = _rewrite_instruction(state, dep_node.ir_node)
+            if is_expanded:
+                # Generate 8 ALU ops for expanded VALU
+                alu_schedule = expanded_to_alu[idx]
+                dest_base = state.vreg_to_phys[ir.dest] if ir.dest else 0
 
-            engine = dep_node.ir_node.engine
-            if engine not in bundles[cycle]:
-                bundles[cycle][engine] = []
-            bundles[cycle][engine].append(new_args)
+                # Get source base addresses from operand_vregs
+                src1_base = 0
+                src2_base = 0
+                if 2 in ir.operand_vregs:
+                    src1_vregs = ir.operand_vregs[2]
+                    if isinstance(src1_vregs, list) and src1_vregs:
+                        src1_base = state.vreg_to_phys[src1_vregs[0]]
+                    elif isinstance(src1_vregs, tuple):
+                        vreg, offset = src1_vregs
+                        src1_base = state.vreg_to_phys[vreg] + offset
+                if 3 in ir.operand_vregs:
+                    src2_vregs = ir.operand_vregs[3]
+                    if isinstance(src2_vregs, list) and src2_vregs:
+                        src2_base = state.vreg_to_phys[src2_vregs[0]]
+                    elif isinstance(src2_vregs, tuple):
+                        vreg, offset = src2_vregs
+                        src2_base = state.vreg_to_phys[vreg] + offset
+
+                # Generate 8 ALU ops
+                op = ir.op
+                for alu_cycle, lane in alu_schedule:
+                    alu_args = (op, dest_base + lane, src1_base + lane, src2_base + lane)
+                    if "alu" not in bundles[alu_cycle]:
+                        bundles[alu_cycle]["alu"] = []
+                    bundles[alu_cycle]["alu"].append(alu_args)
+            else:
+                # Normal instruction - rewrite with allocated addresses
+                new_args = _rewrite_instruction(state, ir)
+
+                # Add to bundle
+                engine = ir.engine
+                if engine not in bundles[cycle]:
+                    bundles[cycle][engine] = []
+                bundles[cycle][engine].append(new_args)
+
+    _record_timing("bb_schedule", time.perf_counter() - start_time)
 
     if debug:
-        _dump_bb_schedule(scheduler, result, dep_nodes, IR_DUMP_DIR)
+        _dump_bb_schedule(scheduler, result, dep_nodes, greedy_num_cycles, IR_DUMP_DIR)
         _dump_allocation_bb(state, IR_DUMP_DIR)
+        _dump_timing()
 
     return bundles
 
@@ -478,6 +760,7 @@ def _dump_bb_schedule(
     scheduler: BBScheduler,
     result: ScheduleResult,
     dep_nodes: list[DepNode],
+    greedy_num_cycles: int,
     ir_dump_dir: Path,
 ) -> None:
     """Write B&B search statistics and final schedule to debug file."""
@@ -486,8 +769,41 @@ def _dump_bb_schedule(
         f.write("# Branch-and-Bound Scheduler\n\n")
         f.write(f"Input: {len(dep_nodes)} instructions\n")
         f.write(f"Final schedule: {result.num_cycles} cycles\n")
+        f.write(f"Greedy schedule: {greedy_num_cycles} cycles\n")
+        improvement = greedy_num_cycles - result.num_cycles
+        if greedy_num_cycles > 0:
+            improvement_pct = 100.0 * improvement / greedy_num_cycles
+            f.write(f"Improvement: {improvement} cycles ({improvement_pct:.1f}%)\n")
         f.write(f"Optimal: {result.is_optimal}\n")
-        f.write(f"Nodes explored: {result.nodes_explored}\n\n")
+        f.write(f"Nodes explored: {result.nodes_explored}\n")
+        if result.nodes_explored > 0:
+            f.write(f"Nodes/second: {result.nodes_explored / scheduler._timing['search']:.0f}\n")
+        f.write("\n")
+
+        # Internal timing breakdown
+        f.write("## B&B Timing Breakdown\n\n")
+        total_search = scheduler._timing["search"]
+        f.write(f"Total search time: {total_search*1000:.1f} ms\n")
+        f.write(f"Greedy schedule:   {scheduler._timing['greedy']*1000:.1f} ms\n\n")
+
+        if total_search > 0:
+            f.write(f"{'Component':<20} {'Time (ms)':>12} {'%':>8}\n")
+            f.write("-" * 42 + "\n")
+            components = [
+                ("bound_calc", scheduler._timing["bound_calc"]),
+                ("equiv_class", scheduler._timing["equiv_class"]),
+                ("should_branch", scheduler._timing["should_branch"]),
+                ("schedule_class", scheduler._timing["schedule_class"]),
+                ("backtrack", scheduler._timing["backtrack"]),
+            ]
+            accounted = sum(t for _, t in components)
+            other = total_search - accounted
+            components.append(("other", other))
+
+            for name, t in sorted(components, key=lambda x: -x[1]):
+                pct = 100.0 * t / total_search
+                f.write(f"{name:<20} {t*1000:>12.1f} {pct:>7.1f}%\n")
+        f.write("\n")
 
         f.write("## Schedule by Cycle\n\n")
 

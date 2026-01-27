@@ -8,6 +8,7 @@ This module handles the core compilation steps after SSA conversion:
 """
 
 import heapq
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,38 @@ from problem import SLOT_LIMITS, VLEN, SCRATCH_SIZE
 from .types import VReg, IRNode, DepNode
 
 IR_DUMP_DIR = Path("ir_dumps")
+
+
+# Timing data for benchmarking
+_timing_data: dict[str, list[float]] = defaultdict(list)
+
+
+def _record_timing(phase: str, elapsed: float) -> None:
+    """Record timing for a compilation phase."""
+    _timing_data[phase].append(elapsed)
+
+
+def get_timing_stats() -> dict[str, dict[str, float]]:
+    """Get timing statistics for all phases.
+
+    Returns dict of phase -> {count, total, avg, min, max}
+    """
+    stats = {}
+    for phase, times in _timing_data.items():
+        if times:
+            stats[phase] = {
+                "count": len(times),
+                "total": sum(times),
+                "avg": sum(times) / len(times),
+                "min": min(times),
+                "max": max(times),
+            }
+    return stats
+
+
+def clear_timing_data() -> None:
+    """Clear all timing data."""
+    _timing_data.clear()
 
 
 @dataclass
@@ -99,6 +132,174 @@ class ScheduleStats:
             )
 
 
+from .bounds import GraphInfo, _build_graph_info
+
+
+def compute_load_path_score(dep_nodes: list[DepNode], target_node: DepNode) -> int:
+    """Count scalar loads reachable from this instruction.
+
+    This is used to prioritize scheduling instructions that lead to scalar loads,
+    since scalar loads are often the bottleneck (only 2 slots/cycle).
+
+    Args:
+        dep_nodes: List of all DepNodes in the graph
+        target_node: The node to compute the score for
+
+    Returns:
+        Number of scalar loads (load.load ops) reachable from target_node
+    """
+    if not dep_nodes:
+        return 0
+
+    # Build graph info (reuses existing infrastructure)
+    graph_info = _build_graph_info(dep_nodes)
+
+    # Find target index
+    node_to_idx = {id(dn): i for i, dn in enumerate(dep_nodes)}
+    target_idx = node_to_idx.get(id(target_node))
+    if target_idx is None:
+        return 0
+
+    return _compute_load_path_score_from_graph(dep_nodes, graph_info, target_idx)
+
+
+def _compute_load_path_score_from_graph(
+    dep_nodes: list[DepNode],
+    graph_info: GraphInfo,
+    target_idx: int
+) -> int:
+    """Count scalar loads reachable from instruction at target_idx.
+
+    Internal function that works with precomputed GraphInfo for efficiency.
+    """
+    # DFS to count reachable scalar loads
+    score = 0
+    visited: set[int] = set()
+    stack = [target_idx]
+
+    while stack:
+        node_idx = stack.pop()
+        if node_idx in visited:
+            continue
+        visited.add(node_idx)
+
+        dn = dep_nodes[node_idx]
+        # Check if this is a scalar load (engine=load, op=load)
+        # Excludes const and vload
+        if dn.ir_node.engine == "load" and dn.ir_node.op == "load":
+            score += 1
+
+        stack.extend(graph_info.successors[node_idx])
+
+    return score
+
+
+# =============================================================================
+# VALU-to-ALU Expansion (Optimization 4)
+# =============================================================================
+
+# Operations that can be converted from VALU to ALU
+EXPANDABLE_VALU_OPS = frozenset([
+    "+", "-", "*", "//", "%",  # Arithmetic
+    "&", "|", "^",              # Bitwise
+    "<<", ">>",                 # Shifts
+    "<", "==",                  # Comparisons
+])
+
+
+def can_expand_valu_to_alu(dep_node: DepNode) -> bool:
+    """Check if a VALU operation can be expanded to ALU operations.
+
+    Args:
+        dep_node: The dependency node to check
+
+    Returns:
+        True if the operation can be expanded to 8 ALU ops
+    """
+    ir = dep_node.ir_node
+    if ir.engine != "valu":
+        return False
+    return ir.op in EXPANDABLE_VALU_OPS
+
+
+def find_earliest_valu_slot(bundles: list[dict], min_cycle: int) -> int:
+    """Find the earliest cycle where a VALU slot is available.
+
+    Args:
+        bundles: Current schedule bundles
+        min_cycle: Minimum cycle (from dependency constraints)
+
+    Returns:
+        Cycle number where VALU can be scheduled
+    """
+    valu_limit = SLOT_LIMITS["valu"]
+
+    for cycle in range(min_cycle, len(bundles)):
+        valu_count = len(bundles[cycle].get("valu", []))
+        if valu_count < valu_limit:
+            return cycle
+
+    # Need a new cycle
+    return max(min_cycle, len(bundles))
+
+
+def find_earliest_alu_completion(bundles: list[dict], min_cycle: int, n_ops: int = 8) -> int:
+    """Find the earliest cycle when n_ops ALU operations could all complete.
+
+    The ALU ops can be spread across multiple cycles if needed.
+
+    Args:
+        bundles: Current schedule bundles
+        min_cycle: Minimum cycle (from dependency constraints)
+        n_ops: Number of ALU ops to schedule (default 8 for VALU expansion)
+
+    Returns:
+        Cycle number when the last ALU op would complete
+    """
+    alu_limit = SLOT_LIMITS["alu"]
+    remaining = n_ops
+    current_cycle = min_cycle
+
+    while remaining > 0:
+        if current_cycle < len(bundles):
+            alu_count = len(bundles[current_cycle].get("alu", []))
+            available = alu_limit - alu_count
+        else:
+            available = alu_limit
+
+        scheduled_this_cycle = min(remaining, available)
+        remaining -= scheduled_this_cycle
+
+        if remaining > 0:
+            current_cycle += 1
+
+    return current_cycle
+
+
+def _count_available_alu_slots(bundles: list[dict], start_cycle: int, end_cycle: int) -> int:
+    """Count total available ALU slots in a range of cycles.
+
+    Args:
+        bundles: Current schedule bundles
+        start_cycle: First cycle to check
+        end_cycle: Last cycle to check (inclusive)
+
+    Returns:
+        Total available ALU slots
+    """
+    alu_limit = SLOT_LIMITS["alu"]
+    total = 0
+
+    for cycle in range(start_cycle, end_cycle + 1):
+        if cycle < len(bundles):
+            used = len(bundles[cycle].get("alu", []))
+        else:
+            used = 0
+        total += alu_limit - used
+
+    return total
+
+
 class AllocationError(Exception):
     """Raised when register allocation fails due to resource exhaustion."""
     pass
@@ -145,6 +346,8 @@ def build_dep_graph(ir_nodes: list[IRNode], debug: bool = False) -> list[DepNode
     Creates DepNodes wrapping each IRNode and populates RAW dependencies
     based on the `uses` field of each IRNode.
     """
+    start_time = time.perf_counter()
+
     if not ir_nodes:
         return []
 
@@ -174,6 +377,7 @@ def build_dep_graph(ir_nodes: list[IRNode], debug: bool = False) -> list[DepNode
     if debug:
         _dump_dep_graph(dep_nodes, "02_dep_graph.txt")
 
+    _record_timing("build_dep_graph", time.perf_counter() - start_time)
     return dep_nodes
 
 
@@ -186,6 +390,8 @@ def eliminate_dead_code(dep_nodes: list[DepNode], debug: bool = False) -> list[D
 
     Uses backward propagation from side-effect instructions.
     """
+    start_time = time.perf_counter()
+
     if not dep_nodes:
         return []
 
@@ -220,6 +426,7 @@ def eliminate_dead_code(dep_nodes: list[DepNode], debug: bool = False) -> list[D
     if debug:
         _dump_dce(before_count, len(result))
 
+    _record_timing("eliminate_dead_code", time.perf_counter() - start_time)
     return result
 
 
@@ -459,13 +666,25 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict]:
 
     Uses a two-pass approach:
     Pass 1: Determine cycle for each instruction (list scheduling)
+            - For expandable VALU ops, decide whether to expand to ALU
     Pass 2: Process in cycle order, allocating and expiring correctly
+            - Generate ALU ops for expanded VALU instructions
+
+    Args:
+        dep_nodes: List of dependency nodes to schedule
+        debug: If True, dump debug info to files
     """
+    start_time = time.perf_counter()
+
     if not dep_nodes:
         return []
 
     # Pre-pass: Find coalesced scalar groups
     coalesced_scalars = _find_coalesced_groups(dep_nodes)
+
+    # Track which VALU ops are expanded to ALU
+    # Maps dep_node index -> list of (cycle, lane) for each of the 8 ALU ops
+    expanded_valu: dict[int, list[tuple[int, int]]] = {}
 
     # Pass 1: Determine cycles for all instructions
     bundles: list[dict] = []
@@ -474,10 +693,34 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict]:
         min_cycle = 0
         for dep in dep_node.deps:
             if dep.scheduled_index is not None:
-                min_cycle = max(min_cycle, dep.scheduled_index + 1)
+                # If the dependency was expanded, wait for all its ALU ops
+                dep_idx = dep_nodes.index(dep)
+                if dep_idx in expanded_valu:
+                    # Last ALU op cycle
+                    max_dep_cycle = max(c for c, _ in expanded_valu[dep_idx])
+                    min_cycle = max(min_cycle, max_dep_cycle + 1)
+                else:
+                    min_cycle = max(min_cycle, dep.scheduled_index + 1)
 
-        # Find actual cycle by trying to pack
         engine = dep_node.ir_node.engine
+
+        # Check if this is an expandable VALU op
+        if can_expand_valu_to_alu(dep_node):
+            # Compare VALU slot availability vs ALU completion time
+            valu_cycle = find_earliest_valu_slot(bundles, min_cycle)
+            alu_completion = find_earliest_alu_completion(bundles, min_cycle, n_ops=8)
+
+            # Expand if ALU completes earlier (strictly better)
+            if alu_completion < valu_cycle:
+                # Schedule as 8 ALU ops
+                alu_schedule = _schedule_alu_expansion(bundles, min_cycle, n_ops=8)
+                expanded_valu[idx] = alu_schedule
+
+                # The "completion cycle" for dependencies is the last ALU op
+                dep_node.scheduled_index = max(c for c, _ in alu_schedule)
+                continue
+
+        # Normal scheduling (VALU or non-expandable)
         actual_cycle = None
         for i in range(min_cycle, len(bundles)):
             if _can_pack(bundles[i], engine):
@@ -516,45 +759,130 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict]:
     state.last_use_cycle = last_use_cycle
     state.coalesced_scalars = coalesced_scalars
 
-    # Group dep_nodes by cycle
-    nodes_by_cycle: dict[int, list[DepNode]] = {}
-    for dep_node in dep_nodes:
-        cycle = dep_node.scheduled_index
-        if cycle not in nodes_by_cycle:
-            nodes_by_cycle[cycle] = []
-        nodes_by_cycle[cycle].append(dep_node)
+    # Group ALL dep_nodes by their completion cycle
+    # For expanded nodes, use the first cycle (when allocation happens)
+    nodes_by_cycle: dict[int, list[tuple[int, DepNode, bool]]] = {}  # cycle -> [(idx, node, is_expanded)]
+    for idx, dep_node in enumerate(dep_nodes):
+        if idx in expanded_valu:
+            # Expanded nodes: use first ALU cycle for allocation
+            first_cycle = min(c for c, _ in expanded_valu[idx])
+            if first_cycle not in nodes_by_cycle:
+                nodes_by_cycle[first_cycle] = []
+            nodes_by_cycle[first_cycle].append((idx, dep_node, True))
+        else:
+            cycle = dep_node.scheduled_index
+            if cycle not in nodes_by_cycle:
+                nodes_by_cycle[cycle] = []
+            nodes_by_cycle[cycle].append((idx, dep_node, False))
+
+    # Determine max cycle
+    max_cycle = 0
+    if nodes_by_cycle:
+        max_cycle = max(nodes_by_cycle.keys())
+    for alu_schedule in expanded_valu.values():
+        max_cycle = max(max_cycle, max(c for c, _ in alu_schedule))
 
     # Clear bundles for pass 2
-    bundles = [{} for _ in range(max(nodes_by_cycle.keys()) + 1)] if nodes_by_cycle else []
+    bundles = [{} for _ in range(max_cycle + 1)]
 
-    # Pre-allocate all source VRegs before rewriting
-    # This ensures sources are allocated before they're used
+    # Process all nodes in cycle order
     for cycle in sorted(nodes_by_cycle.keys()):
         _expire_allocations(state, cycle)
 
-        for dep_node in nodes_by_cycle[cycle]:
+        for idx, dep_node, is_expanded in nodes_by_cycle[cycle]:
+            ir = dep_node.ir_node
+
             # Allocate all source VRegs first
-            for vreg in dep_node.ir_node.uses:
+            for vreg in ir.uses:
                 _allocate_vreg(state, vreg, cycle)
 
             # Then allocate destination VReg (if any)
-            if dep_node.ir_node.dest:
-                _allocate_vreg(state, dep_node.ir_node.dest, cycle)
+            if ir.dest:
+                _allocate_vreg(state, ir.dest, cycle)
 
-            # Rewrite instruction with new addresses
-            new_args = _rewrite_instruction(state, dep_node.ir_node)
+            if is_expanded:
+                # Generate 8 ALU ops for expanded VALU
+                alu_schedule = expanded_valu[idx]
+                dest_base = state.vreg_to_phys[ir.dest] if ir.dest else 0
 
-            # Add to bundle
-            engine = dep_node.ir_node.engine
-            if engine not in bundles[cycle]:
-                bundles[cycle][engine] = []
-            bundles[cycle][engine].append(new_args)
+                # Get source base addresses from operand_vregs
+                src1_base = 0
+                src2_base = 0
+                if 2 in ir.operand_vregs:
+                    src1_vregs = ir.operand_vregs[2]
+                    if isinstance(src1_vregs, list) and src1_vregs:
+                        src1_base = state.vreg_to_phys[src1_vregs[0]]
+                    elif isinstance(src1_vregs, tuple):
+                        vreg, offset = src1_vregs
+                        src1_base = state.vreg_to_phys[vreg] + offset
+                if 3 in ir.operand_vregs:
+                    src2_vregs = ir.operand_vregs[3]
+                    if isinstance(src2_vregs, list) and src2_vregs:
+                        src2_base = state.vreg_to_phys[src2_vregs[0]]
+                    elif isinstance(src2_vregs, tuple):
+                        vreg, offset = src2_vregs
+                        src2_base = state.vreg_to_phys[vreg] + offset
+
+                # Generate 8 ALU ops
+                op = ir.op
+                for alu_cycle, lane in alu_schedule:
+                    alu_args = (op, dest_base + lane, src1_base + lane, src2_base + lane)
+                    if "alu" not in bundles[alu_cycle]:
+                        bundles[alu_cycle]["alu"] = []
+                    bundles[alu_cycle]["alu"].append(alu_args)
+            else:
+                # Normal instruction - rewrite with allocated addresses
+                new_args = _rewrite_instruction(state, ir)
+
+                # Add to bundle
+                engine = ir.engine
+                if engine not in bundles[cycle]:
+                    bundles[cycle][engine] = []
+                bundles[cycle][engine].append(new_args)
+
+    _record_timing("schedule", time.perf_counter() - start_time)
 
     if debug:
         _dump_schedule(bundles, dep_nodes)
         _dump_allocation(state)
+        _dump_timing()
 
     return bundles
+
+
+def _schedule_alu_expansion(bundles: list[dict], min_cycle: int, n_ops: int = 8) -> list[tuple[int, int]]:
+    """Schedule n_ops ALU operations, spreading across cycles as needed.
+
+    Returns list of (cycle, lane) tuples indicating where each ALU op is scheduled.
+    Also reserves the slots in the bundles.
+    """
+    alu_limit = SLOT_LIMITS["alu"]
+    schedule = []
+    remaining = n_ops
+    current_cycle = min_cycle
+    lane = 0
+
+    while remaining > 0:
+        # Ensure bundle exists
+        while current_cycle >= len(bundles):
+            bundles.append({})
+
+        if "alu" not in bundles[current_cycle]:
+            bundles[current_cycle]["alu"] = []
+
+        available = alu_limit - len(bundles[current_cycle]["alu"])
+        to_schedule = min(remaining, available)
+
+        for _ in range(to_schedule):
+            schedule.append((current_cycle, lane))
+            bundles[current_cycle]["alu"].append(None)  # Placeholder
+            lane += 1
+            remaining -= 1
+
+        if remaining > 0:
+            current_cycle += 1
+
+    return schedule
 
 
 def _can_pack(bundle: dict, engine: str) -> bool:
@@ -850,3 +1178,51 @@ def _dump_allocation(state: AllocationState) -> None:
                     f.write(f"  idx {idx}: {event_type} addr {addr} (v{vreg.id})\n")
                 else:
                     f.write(f"  idx {idx}: {event_type} addr {addr}\n")
+
+
+def _dump_timing() -> None:
+    """Write timing statistics to debug file."""
+    IR_DUMP_DIR.mkdir(exist_ok=True)
+    stats = get_timing_stats()
+
+    with open(IR_DUMP_DIR / "00_timing.txt", "w") as f:
+        f.write("=" * 70 + "\n")
+        f.write("COMPILATION TIMING STATISTICS\n")
+        f.write("=" * 70 + "\n\n")
+
+        if not stats:
+            f.write("No timing data recorded.\n")
+            return
+
+        # Calculate total time
+        total_time = sum(s["total"] for s in stats.values())
+
+        f.write(f"Total compilation time: {total_time*1000:.3f} ms\n\n")
+
+        f.write("-" * 70 + "\n")
+        f.write(f"{'Phase':<25} {'Count':>8} {'Total (ms)':>12} {'Avg (ms)':>12} {'%':>8}\n")
+        f.write("-" * 70 + "\n")
+
+        # Sort by total time descending
+        sorted_phases = sorted(stats.items(), key=lambda x: x[1]["total"], reverse=True)
+
+        for phase, data in sorted_phases:
+            pct = (data["total"] / total_time * 100) if total_time > 0 else 0
+            f.write(f"{phase:<25} {data['count']:>8} {data['total']*1000:>12.3f} {data['avg']*1000:>12.3f} {pct:>7.1f}%\n")
+
+        f.write("-" * 70 + "\n")
+        f.write(f"{'TOTAL':<25} {'':<8} {total_time*1000:>12.3f}\n")
+
+        # Add detailed breakdown if multiple calls
+        f.write("\n")
+        f.write("=" * 70 + "\n")
+        f.write("DETAILED TIMING (min/max)\n")
+        f.write("=" * 70 + "\n\n")
+
+        for phase, data in sorted_phases:
+            if data["count"] > 1:
+                f.write(f"{phase}:\n")
+                f.write(f"  min: {data['min']*1000:.3f} ms\n")
+                f.write(f"  max: {data['max']*1000:.3f} ms\n")
+                f.write(f"  avg: {data['avg']*1000:.3f} ms\n")
+                f.write(f"  count: {data['count']}\n\n")
