@@ -69,22 +69,76 @@ class KernelBuilder:
 
         return self.const_map[val]
 
-    def build_hash(self, val_hash_addr, tmp1, tmp2):
+    def build_hash(self, val, tmp1, tmp2):
+        """Build optimized hash computation.
+
+        Original hash stages from HASH_STAGES:
+            Stage 0: (val + 0x7ED55D16) + (val << 12)  = val * 4097 + c0
+            Stage 1: (val ^ 0xC761C23C) ^ (val >> 19)
+            Stage 2: (val + 0x165667B1) + (val << 5)   = val * 33 + c2
+            Stage 3: (val + 0xD3A2646C) ^ (val << 9)
+            Stage 4: (val + 0xFD7046C5) + (val << 3)   = val * 9 + c4
+            Stage 5: (val ^ 0xB55A4F09) ^ (val >> 16)
+
+        Optimizations applied:
+            - Stages 0, 4: (val + c) + (val << n) = val * (1 + 2^n) + c  [1 op each]
+            - Stages 1, 5: XOR stages, no algebraic simplification      [3 ops each]
+            - Stages 2+3 FUSED: Since stage 3 uses left shift, we can fuse:
+                Original: t2 = val * 33 + c2; t3 = (t2 + c3) ^ (t2 << 9)
+                Fused:    tmp = val * 16896 + (c2 << 9)    # 16896 = 33 * 512
+                          val = val * 33 + (c2 + c3)
+                          val = val ^ tmp                   [3 ops total, saves 1]
+
+        Total: 1 + 3 + 3 + 1 + 3 = 11 ops per hash (was 12 before fusion)
+        """
         slots = []
 
-        for op1, val1, op2, op3, val3 in HASH_STAGES:
-            # Optimization: For stages where op2="+" and op3="<<":
-            # (val + const1) + (val << shift) = val * (1 + 2^shift) + const1
-            # This can be done with a single multiply_add instruction
-            if op2 == "+" and op3 == "<<":
-                multiplier = 1 + (1 << val3)
-                slots.append(("valu", ("multiply_add", val_hash_addr, val_hash_addr,
-                              self.scratch_const(multiplier), self.scratch_const(val1))))
-            else:
-                # Original 3-op sequence for XOR stages
-                slots.append(("valu", (op1, tmp1, val_hash_addr, self.scratch_const(val1))))
-                slots.append(("valu", (op3, tmp2, val_hash_addr, self.scratch_const(val3))))
-                slots.append(("valu", (op2, val_hash_addr, tmp1, tmp2)))
+        # --- Stage 0: val = val * 4097 + c0 ---
+        # (val + c0) + (val << 12) = val * (1 + 4096) + c0
+        c0 = 0x7ED55D16
+        slots.append(("valu", ("multiply_add", val, val,
+                      self.scratch_const(4097), self.scratch_const(c0))))
+
+        # --- Stage 1: val = (val ^ c1) ^ (val >> 19) ---
+        # XOR stage - cannot be simplified algebraically
+        c1 = 0xC761C23C
+        slots.append(("valu", ("^", tmp1, val, self.scratch_const(c1))))
+        slots.append(("valu", (">>", tmp2, val, self.scratch_const(19))))
+        slots.append(("valu", ("^", val, tmp1, tmp2)))
+
+        # --- Stages 2+3 FUSED ---
+        # Stage 2: t2 = val * 33 + c2
+        # Stage 3: result = (t2 + c3) ^ (t2 << 9)
+        #
+        # Algebraic fusion (since << distributes over +):
+        #   t2 << 9 = (val * 33 + c2) << 9 = val * 16896 + (c2 << 9)
+        #   t2 + c3 = val * 33 + c2 + c3
+        #   result = (val * 33 + c2 + c3) ^ (val * 16896 + (c2 << 9))
+        #
+        # Compute in parallel then XOR:
+        c2 = 0x165667B1
+        c3 = 0xD3A2646C
+        c2_shifted = (c2 << 9) & 0xFFFFFFFF      # c2 * 512
+        c2_plus_c3 = (c2 + c3) & 0xFFFFFFFF
+
+        slots.append(("valu", ("multiply_add", tmp1, val,
+                      self.scratch_const(16896), self.scratch_const(c2_shifted))))
+        slots.append(("valu", ("multiply_add", val, val,
+                      self.scratch_const(33), self.scratch_const(c2_plus_c3))))
+        slots.append(("valu", ("^", val, val, tmp1)))
+
+        # --- Stage 4: val = val * 9 + c4 ---
+        # (val + c4) + (val << 3) = val * (1 + 8) + c4
+        c4 = 0xFD7046C5
+        slots.append(("valu", ("multiply_add", val, val,
+                      self.scratch_const(9), self.scratch_const(c4))))
+
+        # --- Stage 5: val = (val ^ c5) ^ (val >> 16) ---
+        # XOR stage - cannot be simplified algebraically
+        c5 = 0xB55A4F09
+        slots.append(("valu", ("^", tmp1, val, self.scratch_const(c5))))
+        slots.append(("valu", (">>", tmp2, val, self.scratch_const(16))))
+        slots.append(("valu", ("^", val, tmp1, tmp2)))
 
         return slots
 
