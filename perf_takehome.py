@@ -152,9 +152,11 @@ class KernelBuilder:
         zero_const = self.scratch_const(0)
         one_const = self.scratch_const(1)
         two_const = self.scratch_const(2)
+        four_const = self.scratch_const(4)
         tmp1 = self.alloc_scratch("tmp1", length=VLEN)
         tmp2 = self.alloc_scratch("tmp2", length=VLEN)
         tmp3 = self.alloc_scratch("tmp3", length=VLEN)
+        tmp4 = self.alloc_scratch("tmp4", length=VLEN)
         # Scratch space addresses
         init_vars = [
             "rounds",
@@ -183,28 +185,25 @@ class KernelBuilder:
         vec_n_nodes = self.alloc_scratch("vec_n_nodes", length=VLEN)
         self.ops.append(("valu", ("vbroadcast", vec_n_nodes, self.scratch["n_nodes"])))
 
-        # Preload forest_values[0..7] as vectors (broadcast once at start)
-        # This trades scratch space for VALU cycles in the loop
+        # === Preload forest nodes 0-14 as broadcast vectors ===
+        # Two vloads: forest_values[0..7] and forest_values[8..15]
         preload_base = self.alloc_scratch("preload_base", length=VLEN)
         self.ops.append(("load", ("vload", preload_base, self.scratch["forest_values_p"])))
 
-        # Pre-broadcast values 0, 1, 2 for rounds 0 and 1
-        preload_vec_0 = self.alloc_scratch("preload_vec_0", length=VLEN)
-        preload_vec_1 = self.alloc_scratch("preload_vec_1", length=VLEN)
-        preload_vec_2 = self.alloc_scratch("preload_vec_2", length=VLEN)
-        self.ops.append(("valu", ("vbroadcast", preload_vec_0, preload_base + 0)))
-        self.ops.append(("valu", ("vbroadcast", preload_vec_1, preload_base + 1)))
-        self.ops.append(("valu", ("vbroadcast", preload_vec_2, preload_base + 2)))
+        preload_base_2 = self.alloc_scratch("preload_base_2", length=VLEN)
+        addr_for_8_15 = self.alloc_scratch("addr_for_8_15", length=1)
+        self.ops.append(("alu", ("+", addr_for_8_15, self.scratch["forest_values_p"], self.scratch_const(8))))
+        self.ops.append(("load", ("vload", preload_base_2, addr_for_8_15)))
 
-        # Pre-broadcast values 3, 4, 5, 6 for round 2
-        preload_vec_3 = self.alloc_scratch("preload_vec_3", length=VLEN)
-        preload_vec_4 = self.alloc_scratch("preload_vec_4", length=VLEN)
-        preload_vec_5 = self.alloc_scratch("preload_vec_5", length=VLEN)
-        preload_vec_6 = self.alloc_scratch("preload_vec_6", length=VLEN)
-        self.ops.append(("valu", ("vbroadcast", preload_vec_3, preload_base + 3)))
-        self.ops.append(("valu", ("vbroadcast", preload_vec_4, preload_base + 4)))
-        self.ops.append(("valu", ("vbroadcast", preload_vec_5, preload_base + 5)))
-        self.ops.append(("valu", ("vbroadcast", preload_vec_6, preload_base + 6)))
+        # Allocate and broadcast all 15 node vectors (0-14)
+        preload_vec = []
+        for i in range(15):
+            addr = self.alloc_scratch(f"preload_vec_{i}", length=VLEN)
+            preload_vec.append(addr)
+            if i < 8:
+                self.ops.append(("valu", ("vbroadcast", addr, preload_base + i)))
+            else:
+                self.ops.append(("valu", ("vbroadcast", addr, preload_base_2 + (i - 8))))
 
         addr_indices = self.alloc_scratch("addr_indices", length=1)
         addr_values = self.alloc_scratch("addr_values", length=1)
@@ -224,24 +223,56 @@ class KernelBuilder:
 
                 if effective_round == 0:
                     # Round 0: All indices are 0, XOR directly with preloaded vector
-                    body.append(("valu", ("^", tmp_val, tmp_val, preload_vec_0)))
+                    body.append(("valu", ("^", tmp_val, tmp_val, preload_vec[0])))
                 elif effective_round == 1:
                     # Round 1: Indices can only be 1 or 2
                     # Use pre-broadcast vectors with vselect
                     body.append(("valu", ("&", tmp2, tmp_idx, one_const)))  # tmp2 = idx & 1
-                    body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec_1, preload_vec_2)))
+                    body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec[1], preload_vec[2])))
                     body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
                 elif effective_round == 2:
                     # Round 2: Indices can only be 3, 4, 5, or 6
                     body.append(("valu", ("&", tmp2, tmp_idx, one_const)))  # tmp2 = idx & 1
-                    body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec_3, preload_vec_4)))  # 3 or 4
-                    body.append(("flow", ("vselect", tmp3, tmp2, preload_vec_5, preload_vec_6)))  # 5 or 6
+                    body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec[3], preload_vec[4])))  # 3 or 4
+                    body.append(("flow", ("vselect", tmp3, tmp2, preload_vec[5], preload_vec[6])))  # 5 or 6
                     body.append(("valu", ("+", tmp2, tmp_idx, self.scratch_const(-3 & 0xFFFFFFFF))))  # tmp2 = idx - 3
                     body.append(("valu", ("&", tmp2, tmp2, two_const)))  # tmp2 = (idx - 3) & 2
                     body.append(("flow", ("vselect", tmp_node_val, tmp2, tmp3, tmp_node_val)))  # final
                     body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
+                elif effective_round == 3:
+                    # Level 3: Indices can be 7-14, use nested vselects with 3 bits
+
+                    # rel = idx - 7 gives 0-7
+                    body.append(("valu", ("+", tmp1, tmp_idx, self.scratch_const(-7 & 0xFFFFFFFF))))
+
+                    # bit0 = rel & 1
+                    body.append(("valu", ("&", tmp2, tmp1, one_const)))
+
+                    # First level: select within each pair
+                    body.append(("flow", ("vselect", tmp3, tmp2, preload_vec[8], preload_vec[7])))
+                    body.append(("flow", ("vselect", tmp4, tmp2, preload_vec[10], preload_vec[9])))
+                    body.append(("flow", ("vselect", tmp_node_val, tmp2, preload_vec[12], preload_vec[11])))
+                    body.append(("flow", ("vselect", tmp1, tmp2, preload_vec[14], preload_vec[13])))
+
+                    # bit1 = (idx - 7) & 2
+                    body.append(("valu", ("+", tmp2, tmp_idx, self.scratch_const(-7 & 0xFFFFFFFF))))
+                    body.append(("valu", ("&", tmp2, tmp2, two_const)))
+
+                    # Second level: select within each quad
+                    body.append(("flow", ("vselect", tmp3, tmp2, tmp4, tmp3)))
+                    body.append(("flow", ("vselect", tmp4, tmp2, tmp1, tmp_node_val)))
+
+                    # bit2 = (idx - 7) & 4
+                    body.append(("valu", ("+", tmp2, tmp_idx, self.scratch_const(-7 & 0xFFFFFFFF))))
+                    body.append(("valu", ("&", tmp2, tmp2, four_const)))
+
+                    # Final level: select between quads
+                    body.append(("flow", ("vselect", tmp_node_val, tmp2, tmp4, tmp3)))
+
+                    # XOR with value
+                    body.append(("valu", ("^", tmp_val, tmp_val, tmp_node_val)))
                 else:
-                    # Other rounds: Use scatter-gather
+                    # Other rounds (4+): Use scatter-gather
                     body.append(
                         ("valu", ("+", tmp_node_val, vec_forest_values_p, tmp_idx))
                     )
