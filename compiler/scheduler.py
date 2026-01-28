@@ -898,12 +898,14 @@ def _can_pack(bundle: dict, engine: str) -> bool:
 
 def _dump_dep_graph(dep_nodes: list[DepNode], filename: str) -> None:
     IR_DUMP_DIR.mkdir(exist_ok=True)
+    # Build index map once for O(1) lookups
+    node_to_idx = {id(dn): i for i, dn in enumerate(dep_nodes)}
     with open(IR_DUMP_DIR / filename, "w") as f:
         f.write(f"# Dependency Graph: {len(dep_nodes)} nodes\n\n")
         for i, dn in enumerate(dep_nodes):
             ir = dn.ir_node
             dest = f"v{ir.dest.id}" if ir.dest else "None"
-            dep_indices = [dep_nodes.index(d) for d in dn.deps if d in dep_nodes]
+            dep_indices = [node_to_idx[id(d)] for d in dn.deps if id(d) in node_to_idx]
             f.write(f"[{i:3d}] {ir.engine}.{ir.op:12s} {dest:6s} deps={dep_indices}\n")
 
 
