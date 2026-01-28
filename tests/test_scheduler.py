@@ -41,21 +41,21 @@ class TestEliminateDeadCode(unittest.TestCase):
     def test_removes_dead_code(self):
         converter = SSAConverter()
         ir_nodes = converter.convert([
-            ("load", ("const", 0, 10)),   # dead
-            ("load", ("const", 1, 20)),   # live - used by store
-            ("load", ("const", 100, 0)),  # live - store addr
+            ("load", ("const", 10, 10)),   # dead
+            ("load", ("const", 1, 20)),    # live - used by store
+            ("load", ("const", 100, 999)), # live - store addr (non-zero)
             ("store", ("store", 100, 1)),
         ])
         dep_nodes = build_dep_graph(ir_nodes)
         live = eliminate_dead_code(dep_nodes)
-        self.assertEqual(len(live), 3)  # const 0 removed
+        self.assertEqual(len(live), 3)  # const 10 removed
 
     def test_preserves_side_effects(self):
         converter = SSAConverter()
         ir_nodes = converter.convert([
-            ("load", ("const", 0, 10)),
-            ("load", ("const", 100, 0)),
-            ("store", ("store", 100, 0)),
+            ("load", ("const", 10, 10)),   # live - used by store
+            ("load", ("const", 100, 999)), # live - store addr (non-zero)
+            ("store", ("store", 100, 10)),
         ])
         dep_nodes = build_dep_graph(ir_nodes)
         live = eliminate_dead_code(dep_nodes)

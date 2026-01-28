@@ -9,20 +9,25 @@ class TestSSAConverterBasic(unittest.TestCase):
     """Basic tests for SSAConverter initialization and VReg creation."""
 
     def test_init(self):
-        """Test SSAConverter initializes with empty state."""
+        """Test SSAConverter initializes with pre-allocated zero VRegs."""
         converter = SSAConverter()
-        self.assertEqual(converter.vreg_counter, 0)
-        self.assertEqual(converter.addr_state, {})
+        # v0 = zero scalar, v1 = zero vector (pre-allocated)
+        self.assertEqual(converter.vreg_counter, 2)
+        # Zero scalar at address 0
+        self.assertIn(0, converter.addr_state)
+        self.assertIsNotNone(converter.zero_scalar_vreg)
+        self.assertIsNotNone(converter.zero_vector_vreg)
 
     def test_new_vreg_increments_counter(self):
-        """Test _new_vreg creates unique IDs."""
+        """Test _new_vreg creates unique IDs after pre-allocated VRegs."""
         converter = SSAConverter()
-        v0 = converter._new_vreg()
-        v1 = converter._new_vreg()
+        # v0, v1 are pre-allocated, so next is v2
         v2 = converter._new_vreg()
-        self.assertEqual(v0.id, 0)
-        self.assertEqual(v1.id, 1)
+        v3 = converter._new_vreg()
+        v4 = converter._new_vreg()
         self.assertEqual(v2.id, 2)
+        self.assertEqual(v3.id, 3)
+        self.assertEqual(v4.id, 4)
 
     def test_new_vreg_with_attributes(self):
         """Test _new_vreg preserves is_vector attribute."""
@@ -37,11 +42,11 @@ class TestSSAConverterScalarWriteRead(unittest.TestCase):
     def test_scalar_write_read_chain(self):
         """Test simple scalar write followed by read."""
         converter = SSAConverter()
-        # Initialize addresses 1, 2, and 100 (store addr) with const
+        # v0=zero_scalar, v1=zero_vector are pre-allocated
         instructions = [
             ("load", ("const", 1, 10)),
             ("load", ("const", 2, 20)),
-            ("load", ("const", 100, 0)),  # Initialize store address
+            ("load", ("const", 100, 999)),  # Non-zero to avoid elimination
             ("alu", ("+", 10, 1, 2)),
             ("store", ("store", 100, 10)),
         ]
@@ -49,49 +54,50 @@ class TestSSAConverterScalarWriteRead(unittest.TestCase):
 
         self.assertEqual(len(ir_nodes), 5)
 
-        # First const creates v0
-        self.assertEqual(ir_nodes[0].dest.id, 0)
+        # First const creates v2 (v0, v1 pre-allocated)
+        self.assertEqual(ir_nodes[0].dest.id, 2)
         self.assertEqual(ir_nodes[0].op, "const")
 
-        # Second const creates v1
-        self.assertEqual(ir_nodes[1].dest.id, 1)
+        # Second const creates v3
+        self.assertEqual(ir_nodes[1].dest.id, 3)
 
-        # Third const creates v2 (store address)
-        self.assertEqual(ir_nodes[2].dest.id, 2)
+        # Third const creates v4 (store address)
+        self.assertEqual(ir_nodes[2].dest.id, 4)
 
-        # ALU reads v0 and v1, creates v3
-        self.assertEqual(ir_nodes[3].dest.id, 3)
+        # ALU reads v2 and v3, creates v5
+        self.assertEqual(ir_nodes[3].dest.id, 5)
         self.assertEqual(len(ir_nodes[3].uses), 2)
         self.assertIn(ir_nodes[0].dest, ir_nodes[3].uses)
         self.assertIn(ir_nodes[1].dest, ir_nodes[3].uses)
 
-        # Store reads v2 (addr) and v3 (src)
+        # Store reads v4 (addr) and v5 (src)
         self.assertIsNone(ir_nodes[4].dest)
         self.assertIn(ir_nodes[3].dest, ir_nodes[4].uses)
 
     def test_multiple_writes_same_address(self):
         """Test SSA renaming for multiple writes to same address."""
         converter = SSAConverter()
+        # v0, v1 pre-allocated
         instructions = [
             ("load", ("const", 1, 5)),
             ("load", ("const", 2, 10)),
-            ("load", ("const", 10, 0)),  # First write to addr 10
-            ("load", ("const", 100, 0)),  # Initialize store address
+            ("load", ("const", 10, 99)),  # First write to addr 10 (non-zero to avoid dedup)
+            ("load", ("const", 100, 200)),  # Initialize store address (non-zero)
             ("alu", ("+", 10, 1, 2)),    # Second write to addr 10 (SSA rename)
             ("store", ("store", 100, 10)),
         ]
         ir_nodes = converter.convert(instructions)
 
-        # const to addr 10 creates v2
-        self.assertEqual(ir_nodes[2].dest.id, 2)
+        # const to addr 10 creates v4 (v0,v1 pre-alloc, v2,v3 first two consts)
+        self.assertEqual(ir_nodes[2].dest.id, 4)
 
-        # const to addr 100 creates v3
-        self.assertEqual(ir_nodes[3].dest.id, 3)
+        # const to addr 100 creates v5
+        self.assertEqual(ir_nodes[3].dest.id, 5)
 
-        # ALU to addr 10 creates v4 (new VReg, SSA rename)
-        self.assertEqual(ir_nodes[4].dest.id, 4)
+        # ALU to addr 10 creates v6 (new VReg, SSA rename)
+        self.assertEqual(ir_nodes[4].dest.id, 6)
 
-        # Store reads v4 (the latest value at addr 10)
+        # Store reads v6 (the latest value at addr 10)
         self.assertIn(ir_nodes[4].dest, ir_nodes[5].uses)
 
 
@@ -155,7 +161,7 @@ class TestSSAConverterVloadScalarReads(unittest.TestCase):
 
         instructions = [
             ("load", ("vload", 20, 5)),  # Writes to 20-27
-            ("load", ("const", 30, 0)),  # Dummy to read from
+            ("load", ("const", 30, 99)),  # Non-zero to avoid identity elimination
             ("alu", ("+", 40, 22, 30)),  # Read element 2 of vector
             ("alu", ("+", 41, 25, 30)),  # Read element 5 of vector
         ]
@@ -180,16 +186,17 @@ class TestSSAConverterScalarLoadsValu(unittest.TestCase):
         converter = SSAConverter()
 
         # Initialize with scalar loads to addresses 40-47
+        # Use i+1 to avoid zero (which gets deduplicated)
         instructions = []
         for i in range(VLEN):
-            instructions.append(("load", ("const", 40 + i, i * 10)))
+            instructions.append(("load", ("const", 40 + i, (i + 1) * 10)))
 
         # Also initialize addresses 48-55
         for i in range(VLEN):
-            instructions.append(("load", ("const", 48 + i, i * 20)))
+            instructions.append(("load", ("const", 48 + i, (i + 1) * 20)))
 
-        # Initialize store address
-        instructions.append(("load", ("const", 100, 0)))
+        # Initialize store address (non-zero)
+        instructions.append(("load", ("const", 100, 999)))
 
         # Vector operation reads from 40-47 and 48-55
         instructions.append(("valu", ("+", 60, 40, 48)))

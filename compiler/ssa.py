@@ -27,6 +27,25 @@ class SSAConverter:
     def __init__(self) -> None:
         self.vreg_counter: int = 0
         self.addr_state: dict[int, AddressState] = {}
+        self.const_vregs: dict[int, VReg] = {}  # value -> canonical VReg
+        self.vreg_values: dict[int, int] = {}   # vreg.id -> constant value
+        self.optimization_stats = {
+            'zero_consts_deduplicated': 0,
+            'one_broadcasts_optimized': 0,
+            'identity_ops_eliminated': 0,
+        }
+        
+        # Create zero scalar (v0) and zero vector (v1) as SSA constants
+        # These represent the zero value - allocator will place them appropriately
+        # Scalars and vectors have separate address spaces, so both can be at "address 0"
+        self.zero_scalar_vreg = self._new_vreg(is_vector=False)
+        self.vreg_values[self.zero_scalar_vreg.id] = 0
+        self.const_vregs[0] = self.zero_scalar_vreg
+        self._record_scalar_write(0, self.zero_scalar_vreg)
+        
+        self.zero_vector_vreg = self._new_vreg(is_vector=True)
+        # Don't call _record_vector_write - it would overwrite scalar addr_state
+        # Vector reads will be handled specially when src is zero_vector_vreg
 
     def _new_vreg(self, is_vector: bool = False) -> VReg:
         """Create a new virtual register with a unique ID.
@@ -37,9 +56,9 @@ class SSAConverter:
         self.vreg_counter += 1
         return vreg
 
-    def _record_scalar_write(self, addr: int, vreg: VReg) -> None:
+    def _record_scalar_write(self, addr: int, vreg: VReg, element_offset: int = 0) -> None:
         """Record that a scalar VReg now holds the value at addr."""
-        self.addr_state[addr] = AddressState(vreg=vreg, element_offset=0)
+        self.addr_state[addr] = AddressState(vreg=vreg, element_offset=element_offset)
 
     def _record_vector_write(self, base: int, vreg: VReg) -> None:
         """Record that a vector VReg now holds values at base to base+VLEN-1."""
@@ -90,7 +109,8 @@ class SSAConverter:
         ir_nodes = []
         for engine, args in instructions:
             node = self._convert_instruction(engine, args)
-            ir_nodes.append(node)
+            if node is not None:  # Filter eliminated instructions
+                ir_nodes.append(node)
 
         if debug:
             self._dump(ir_nodes)
@@ -102,7 +122,11 @@ class SSAConverter:
         """Write SSA form to debug file."""
         IR_DUMP_DIR.mkdir(exist_ok=True)
         with open(IR_DUMP_DIR / "01_ssa_form.txt", "w") as f:
-            f.write(f"# SSA Form: {len(ir_nodes)} instructions\n\n")
+            f.write(f"# SSA Form: {len(ir_nodes)} instructions\n")
+            f.write(f"# Optimizations: {self.optimization_stats}\n")
+            if self.zero_vector_vreg:
+                f.write(f"# Zero vector: v{self.zero_vector_vreg.id}\n")
+            f.write("\n")
             for i, node in enumerate(ir_nodes):
                 dest = f"v{node.dest.id}" if node.dest else "None"
                 uses = ", ".join(f"v{v.id}" for v in node.uses)
@@ -123,12 +147,29 @@ class SSAConverter:
         else:
             raise NotImplementedError(f"Unknown engine {engine}")
 
-    def _convert_alu(self, args: tuple) -> IRNode:
+    def _convert_alu(self, args: tuple) -> IRNode | None:
         """ALU format: (op, dest, src1, src2)"""
         op, dest_addr, src1_addr, src2_addr = args
 
         src1_vreg, src1_offset = self._resolve_scalar_read_with_offset(src1_addr)
         src2_vreg, src2_offset = self._resolve_scalar_read_with_offset(src2_addr)
+        
+        src1_val = self.vreg_values.get(src1_vreg.id)
+        src2_val = self.vreg_values.get(src2_vreg.id)
+        
+        # Identity elimination: X + 0, X ^ 0, X >> 0, X << 0 → forward to X
+        if op in ('+', '^') and src2_val == 0:
+            self._record_scalar_write(dest_addr, src1_vreg, src1_offset)
+            self.optimization_stats['identity_ops_eliminated'] += 1
+            return None
+        if op in ('+', '^') and src1_val == 0:
+            self._record_scalar_write(dest_addr, src2_vreg, src2_offset)
+            self.optimization_stats['identity_ops_eliminated'] += 1
+            return None
+        if op in ('>>', '<<') and src2_val == 0:
+            self._record_scalar_write(dest_addr, src1_vreg, src1_offset)
+            self.optimization_stats['identity_ops_eliminated'] += 1
+            return None
 
         dest_vreg = self._new_vreg(is_vector=False)
         self._record_scalar_write(dest_addr, dest_vreg)
@@ -144,13 +185,38 @@ class SSAConverter:
             uses=uses,
         )
 
-    def _convert_valu(self, args: tuple) -> IRNode:
+    def _convert_valu(self, args: tuple) -> IRNode | None:
         """VALU formats: vbroadcast, multiply_add, binary ops."""
         op = args[0]
 
         if op == "vbroadcast":
             _, dest_addr, src_addr = args
             src_vreg, src_offset = self._resolve_scalar_read_with_offset(src_addr)
+            src_val = self.vreg_values.get(src_vreg.id)
+            
+            # Zero broadcast: forward to pre-allocated zero vector (eliminated)
+            if src_val == 0:
+                self._record_vector_write(dest_addr, self.zero_vector_vreg)
+                self.optimization_stats['zero_consts_deduplicated'] += 1
+                return None  # Eliminated - use pre-allocated zero vector
+            
+            # One broadcast: vbroadcast(1) → valu.== (zero_vector == zero_vector = all 1s)
+            if src_val == 1:
+                dest_vreg = self._new_vreg(is_vector=True)
+                self._record_vector_write(dest_addr, dest_vreg)
+                self.optimization_stats['one_broadcasts_optimized'] += 1
+                return IRNode(
+                    engine="valu",
+                    op="==",
+                    dest=dest_vreg,
+                    operand_vregs={
+                        2: [self.zero_vector_vreg],
+                        3: [self.zero_vector_vreg],
+                    },
+                    original_args=('==', dest_addr, 0, 0),  # Rewritten args
+                    uses=[self.zero_vector_vreg],
+                )
+            
             dest_vreg = self._new_vreg(is_vector=True)
             self._record_vector_write(dest_addr, dest_vreg)
 
@@ -194,6 +260,19 @@ class SSAConverter:
 
             src1_vregs = self._resolve_vector_read(src1_addr)
             src2_vregs = self._resolve_vector_read(src2_addr)
+            
+            # Vector identity elimination: X + zero_vector, X ^ zero_vector → forward to X
+            if op in ('+', '^') and self.zero_vector_vreg is not None:
+                if len(src2_vregs) == 1 and src2_vregs[0] == self.zero_vector_vreg:
+                    self._record_vector_write(dest_addr, src1_vregs[0] if len(src1_vregs) == 1 else self._new_vreg(is_vector=True))
+                    if len(src1_vregs) == 1:
+                        self.optimization_stats['identity_ops_eliminated'] += 1
+                        return None
+                if len(src1_vregs) == 1 and src1_vregs[0] == self.zero_vector_vreg:
+                    self._record_vector_write(dest_addr, src2_vregs[0] if len(src2_vregs) == 1 else self._new_vreg(is_vector=True))
+                    if len(src2_vregs) == 1:
+                        self.optimization_stats['identity_ops_eliminated'] += 1
+                        return None
 
             dest_vreg = self._new_vreg(is_vector=True)
             self._record_vector_write(dest_addr, dest_vreg)
@@ -248,8 +327,18 @@ class SSAConverter:
 
         elif op == "const":
             _, dest_addr, value = args
+            
+            # Deduplicate all constants (not just zero)
+            if value in self.const_vregs:
+                existing_vreg = self.const_vregs[value]
+                self._record_scalar_write(dest_addr, existing_vreg)
+                self.optimization_stats['zero_consts_deduplicated'] += 1
+                return None  # Eliminated
+            
             dest_vreg = self._new_vreg(is_vector=False)
             self._record_scalar_write(dest_addr, dest_vreg)
+            self.vreg_values[dest_vreg.id] = value
+            self.const_vregs[value] = dest_vreg
 
             # const has no source VRegs, position 2 is an immediate
             return IRNode(

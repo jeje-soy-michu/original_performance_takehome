@@ -185,11 +185,11 @@ class TestSSASingleAssignment:
             if node.dest is not None:
                 dest_ids.append(node.dest.id)
 
-        # Ids should be sequential starting from 0
+        # Ids should be sequential starting from 2 (v0, v1 are pre-allocated)
         for i, vreg_id in enumerate(dest_ids):
-            assert vreg_id == i, (
+            assert vreg_id == i + 2, (
                 f"VReg id {vreg_id} at position {i} is not sequential. "
-                f"Expected {i}."
+                f"Expected {i + 2} (v0, v1 are pre-allocated zero VRegs)."
             )
 
     @given(instructions=valid_instruction_sequence())
@@ -206,8 +206,8 @@ class TestSSASingleAssignment:
         converter = SSAConverter()
         ir_nodes = converter.convert(instructions)
 
-        # Track defined VRegs
-        defined_vregs = set()
+        # Track defined VRegs - v0 (zero scalar) and v1 (zero vector) are pre-allocated
+        defined_vregs = {0, 1}
 
         for node in ir_nodes:
             # Check all uses are defined

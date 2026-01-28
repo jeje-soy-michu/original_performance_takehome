@@ -165,25 +165,25 @@ class TestIndexUpdatePattern(unittest.TestCase):
 
         # Simulate the index update pattern
         ir_nodes = converter.convert([
-            # Setup: load idx and val vectors
-            ("load", ("const", 0, 0)),
-            ("load", ("const", 1, 8)),
-            ("load", ("vload", 8, 0)),       # tmp_idx
-            ("load", ("vload", 16, 1)),      # tmp_val
+            # Setup: load idx and val vectors (use non-zero addresses to avoid pre-alloc)
+            ("load", ("const", 10, 100)),
+            ("load", ("const", 11, 108)),
+            ("load", ("vload", 8, 10)),       # tmp_idx
+            ("load", ("vload", 16, 11)),      # tmp_val
 
-            # Constants
-            ("load", ("const", 2, 1)),
-            ("valu", ("vbroadcast", 24, 2)), # one_const
+            # Constants (use values != 0, 1 to avoid optimizations)
+            ("load", ("const", 2, 3)),
+            ("valu", ("vbroadcast", 24, 2)), # three_const
             ("load", ("const", 3, 2)),
             ("valu", ("vbroadcast", 32, 3)), # two_const
 
             # Index update pattern
-            ("valu", ("&", 40, 16, 24)),     # tmp1 = val & 1 (CONVERTIBLE)
-            ("valu", ("multiply_add", 8, 8, 32, 24)),  # idx = 2*idx + 1 (NOT CONVERTIBLE)
+            ("valu", ("&", 40, 16, 24)),     # tmp1 = val & 3 (CONVERTIBLE)
+            ("valu", ("multiply_add", 8, 8, 32, 24)),  # idx = 2*idx + 3 (NOT CONVERTIBLE)
             ("valu", ("+", 8, 8, 40)),       # idx = idx + tmp1 (CONVERTIBLE)
 
             # Store result
-            ("load", ("const", 100, 0)),
+            ("load", ("const", 100, 999)),
             ("store", ("vstore", 100, 8)),
         ])
         dep_nodes = build_dep_graph(ir_nodes)
