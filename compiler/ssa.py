@@ -83,6 +83,41 @@ class SSAConverter:
         state = self.addr_state[addr]
         return (state.vreg, state.element_offset)
 
+    def _try_synthesize_constant(self, target: int) -> tuple[str, int, int] | None:
+        """Try to synthesize target constant from existing constants using ALU.
+        
+        Returns (op, src1_value, src2_value) or None if not possible.
+        """
+        existing = list(self.const_vregs.keys())
+        if len(existing) < 2:
+            return None
+        
+        MOD = 2**32
+        
+        # Try all pairs of existing constants
+        for src1 in existing:
+            for src2 in existing:
+                # Addition
+                if (src1 + src2) % MOD == target:
+                    return ('+', src1, src2)
+                # Subtraction
+                if (src1 - src2) % MOD == target:
+                    return ('-', src1, src2)
+                # XOR
+                if (src1 ^ src2) == target:
+                    return ('^', src1, src2)
+                # Left shift (src2 must be small)
+                if src2 < 32 and (src1 << src2) % MOD == target:
+                    return ('<<', src1, src2)
+                # Right shift
+                if src2 < 32 and (src1 >> src2) == target:
+                    return ('>>', src1, src2)
+                # Multiplication
+                if (src1 * src2) % MOD == target:
+                    return ('*', src1, src2)
+        
+        return None
+
     def _resolve_vector_read(self, base: int) -> list[VReg]:
         """Resolve a vector read, returning VRegs covering the range in order.
 
@@ -335,19 +370,42 @@ class SSAConverter:
                 self.optimization_stats['zero_consts_deduplicated'] += 1
                 return None  # Eliminated
             
+            # Try ALU synthesis from existing constants BEFORE adding to const_vregs
+            synthesis = self._try_synthesize_constant(value)
+            
             dest_vreg = self._new_vreg(is_vector=False)
             self._record_scalar_write(dest_addr, dest_vreg)
             self.vreg_values[dest_vreg.id] = value
             self.const_vregs[value] = dest_vreg
 
-            # const has no source VRegs, position 2 is an immediate
+            if synthesis is not None:
+                alu_op, src1_val, src2_val = synthesis
+                src1_vreg = self.const_vregs[src1_val]
+                src2_vreg = self.const_vregs[src2_val]
+                
+                if 'constants_synthesized' not in self.optimization_stats:
+                    self.optimization_stats['constants_synthesized'] = 0
+                self.optimization_stats['constants_synthesized'] += 1
+                
+                uses = [src1_vreg, src2_vreg] if src1_vreg != src2_vreg else [src1_vreg]
+                
+                return IRNode(
+                    engine="alu",
+                    op=alu_op,
+                    dest=dest_vreg,
+                    operand_vregs={2: (src1_vreg, 0), 3: (src2_vreg, 0)},
+                    original_args=(alu_op, dest_addr, src1_val, src2_val),
+                    uses=uses,
+                )
+
+            # Fallback: flow.add_imm using zero scalar
             return IRNode(
-                engine="load",
-                op=op,
+                engine="flow",
+                op="add_imm",
                 dest=dest_vreg,
-                operand_vregs={},  # No VReg operands
-                original_args=args,
-                uses=[],
+                operand_vregs={2: (self.zero_scalar_vreg, 0)},
+                original_args=("add_imm", dest_addr, 0, value),
+                uses=[self.zero_scalar_vreg],
             )
 
         elif op == "load_offset":

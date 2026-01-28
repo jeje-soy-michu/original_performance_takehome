@@ -101,9 +101,9 @@ class TestComputeLoadPathScore(unittest.TestCase):
         dep_nodes = build_dep_graph(ir_nodes)
         dep_nodes = eliminate_dead_code(dep_nodes)
 
-        # The base const leads to both loads
+        # The base const (now add_imm) leads to both loads
         base_node = next(dn for dn in dep_nodes
-                        if dn.ir_node.op == "const" and dn.ir_node.original_args[2] == 100)
+                        if dn.ir_node.op == "add_imm" and dn.ir_node.original_args[3] == 100)
         score = compute_load_path_score(dep_nodes, base_node)
         self.assertEqual(score, 2)
 
@@ -119,7 +119,7 @@ class TestComputeLoadPathScore(unittest.TestCase):
         dep_nodes = build_dep_graph(ir_nodes)
         dep_nodes = eliminate_dead_code(dep_nodes)
 
-        # The const leading to vload should score 0
+        # The const (now add_imm) leading to vload should score 0
         const_node = dep_nodes[0]
         score = compute_load_path_score(dep_nodes, const_node)
         self.assertEqual(score, 0)

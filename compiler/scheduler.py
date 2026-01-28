@@ -720,6 +720,37 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict]:
                 dep_node.scheduled_index = max(c for c, _ in alu_schedule)
                 continue
 
+        # Check if flow.add_imm can fall back to load.const
+        if engine == "flow" and dep_node.ir_node.op == "add_imm":
+            # Find earliest cycle for flow vs load
+            flow_cycle = None
+            for i in range(min_cycle, len(bundles)):
+                if _can_pack(bundles[i], "flow"):
+                    flow_cycle = i
+                    break
+            if flow_cycle is None:
+                flow_cycle = len(bundles)
+            
+            load_cycle = None
+            for i in range(min_cycle, len(bundles)):
+                if _can_pack(bundles[i], "load"):
+                    load_cycle = i
+                    break
+            if load_cycle is None:
+                load_cycle = len(bundles)
+            
+            # Use load.const if it's available earlier
+            if load_cycle < flow_cycle:
+                engine = "load"
+                ir = dep_node.ir_node
+                # Convert: add_imm dest, zero, value -> const dest, value
+                _, dest_addr, _, value = ir.original_args
+                ir.engine = "load"
+                ir.op = "const"
+                ir.original_args = ("const", dest_addr, value)
+                ir.operand_vregs = {}  # const has no VReg operands
+                ir.uses = []  # const has no uses
+
         # Normal scheduling (VALU or non-expandable)
         actual_cycle = None
         for i in range(min_cycle, len(bundles)):
@@ -834,8 +865,9 @@ def schedule(dep_nodes: list[DepNode], debug: bool = False) -> list[dict]:
                 # Normal instruction - rewrite with allocated addresses
                 new_args = _rewrite_instruction(state, ir)
 
-                # Add to bundle
                 engine = ir.engine
+
+                # Add to bundle
                 if engine not in bundles[cycle]:
                     bundles[cycle][engine] = []
                 bundles[cycle][engine].append(new_args)

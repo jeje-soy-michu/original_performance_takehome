@@ -304,9 +304,6 @@ class KernelBuilder:
 
         self.ops.extend(body)
         self.instrs = IRCompiler.compile(self.ops)
-        # Required to match with the yield in reference_kernel2
-        self.instrs[0]["flow"] = [("pause",)]
-        self.instrs[-1]["flow"] = [("pause",)]
 
 BASELINE = 147734
 

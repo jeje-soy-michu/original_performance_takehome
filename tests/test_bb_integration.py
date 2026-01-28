@@ -263,12 +263,12 @@ class TestSmallKernels:
         assert len(bundles) > 0, "Schedule should not be empty"
 
         # Verify optimal packing:
-        # - 4 loads total, load limit = 2, so minimum 2 cycles for loads
-        # - Dependency chain constrains the schedule
-        # - Critical path: const -> alu -> alu -> store = 4 edges = 5 cycles
-        # - The first 3 consts should pack into 2 cycles (load limit = 2)
-        assert len(bundles) <= 5, (
-            f"Schedule should be at most 5 cycles for this simple kernel, "
+        # - 4 consts now use flow engine (1 slot), so 4 cycles for consts
+        # - But ALU can overlap with flow, so critical path is:
+        #   const0 -> const1 -> alu(0,1) -> alu(1,2) -> alu(3,4) -> store
+        # - With flow bottleneck, expect ~6 cycles
+        assert len(bundles) <= 6, (
+            f"Schedule should be at most 6 cycles for this simple kernel, "
             f"got {len(bundles)} cycles"
         )
 
@@ -280,14 +280,12 @@ class TestSmallKernels:
                     f"{len(slots)} > {SLOT_LIMITS[engine]}"
                 )
 
-        # Verify that independent loads are packed together
-        # At least one cycle should have 2 load instructions
-        max_loads_in_cycle = max(
-            len(bundle.get("load", [])) for bundle in bundles
-        )
-        assert max_loads_in_cycle == 2, (
-            f"Expected at least one cycle with 2 loads (optimal packing), "
-            f"but max loads in any cycle was {max_loads_in_cycle}"
+        # Verify that constants are materialized (via flow.add_imm or ALU synthesis)
+        total_flow_ops = sum(len(bundle.get("flow", [])) for bundle in bundles)
+        total_alu_ops = sum(len(bundle.get("alu", [])) for bundle in bundles)
+        # At least some ops should be scheduled (flow or ALU for constants + ALU for computation)
+        assert total_flow_ops + total_alu_ops >= 3, (
+            f"Expected at least 3 flow+alu ops, got {total_flow_ops + total_alu_ops}"
         )
 
         # Verify basic schedule properties

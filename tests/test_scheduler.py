@@ -40,15 +40,16 @@ class TestEliminateDeadCode(unittest.TestCase):
 
     def test_removes_dead_code(self):
         converter = SSAConverter()
+        # Use values that can't be synthesized from each other
         ir_nodes = converter.convert([
-            ("load", ("const", 10, 10)),   # dead
-            ("load", ("const", 1, 20)),    # live - used by store
-            ("load", ("const", 100, 999)), # live - store addr (non-zero)
+            ("load", ("const", 10, 12345)),   # dead - unique value
+            ("load", ("const", 1, 67890)),    # live - used by store
+            ("load", ("const", 100, 999)),    # live - store addr (non-zero)
             ("store", ("store", 100, 1)),
         ])
         dep_nodes = build_dep_graph(ir_nodes)
         live = eliminate_dead_code(dep_nodes)
-        self.assertEqual(len(live), 3)  # const 10 removed
+        self.assertEqual(len(live), 3)  # const 12345 removed
 
     def test_preserves_side_effects(self):
         converter = SSAConverter()
@@ -77,8 +78,8 @@ class TestSchedule(unittest.TestCase):
         ])
         dep_nodes = build_dep_graph(ir_nodes)
         bundles = schedule(dep_nodes)
-        # Independent loads should pack into one bundle
-        self.assertEqual(len(bundles), 1)
+        # Consts are now flow.add_imm (1 slot per cycle)
+        self.assertEqual(len(bundles), 2)
 
     def test_dependent_ops_sequential(self):
         converter = SSAConverter()
@@ -89,8 +90,8 @@ class TestSchedule(unittest.TestCase):
         ])
         dep_nodes = build_dep_graph(ir_nodes)
         bundles = schedule(dep_nodes)
-        # ALU must come after loads
-        self.assertEqual(len(bundles), 2)
+        # Consts are now flow.add_imm (1 slot), so 2 consts = 2 cycles, ALU = 1 more
+        self.assertEqual(len(bundles), 3)
 
     def test_respects_slot_limits(self):
         converter = SSAConverter()

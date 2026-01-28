@@ -54,9 +54,9 @@ class TestSSAConverterScalarWriteRead(unittest.TestCase):
 
         self.assertEqual(len(ir_nodes), 5)
 
-        # First const creates v2 (v0, v1 pre-allocated)
+        # First const creates v2 (v0, v1 pre-allocated), now as add_imm
         self.assertEqual(ir_nodes[0].dest.id, 2)
-        self.assertEqual(ir_nodes[0].op, "const")
+        self.assertEqual(ir_nodes[0].op, "add_imm")
 
         # Second const creates v3
         self.assertEqual(ir_nodes[1].dest.id, 3)
@@ -186,14 +186,14 @@ class TestSSAConverterScalarLoadsValu(unittest.TestCase):
         converter = SSAConverter()
 
         # Initialize with scalar loads to addresses 40-47
-        # Use i+1 to avoid zero (which gets deduplicated)
+        # Use unique values that won't be deduplicated
         instructions = []
         for i in range(VLEN):
-            instructions.append(("load", ("const", 40 + i, (i + 1) * 10)))
+            instructions.append(("load", ("const", 40 + i, 1000 + i)))
 
-        # Also initialize addresses 48-55
+        # Also initialize addresses 48-55 with different unique values
         for i in range(VLEN):
-            instructions.append(("load", ("const", 48 + i, (i + 1) * 20)))
+            instructions.append(("load", ("const", 48 + i, 2000 + i)))
 
         # Initialize store address (non-zero)
         instructions.append(("load", ("const", 100, 999)))
@@ -205,7 +205,8 @@ class TestSSAConverterScalarLoadsValu(unittest.TestCase):
         ir_nodes = converter.convert(instructions)
 
         # The valu should have uses from all 16 scalar loads
-        valu_node = ir_nodes[17]  # After 16 const loads + 1 store addr
+        # 16 const loads + 1 store addr = 17 nodes, valu is at index 17
+        valu_node = ir_nodes[17]
         self.assertEqual(valu_node.op, "+")
         self.assertTrue(valu_node.dest.is_vector)
 
@@ -372,7 +373,7 @@ class TestSSAConverterLoadInstructions(unittest.TestCase):
         self.assertEqual(len(node.uses), 1)
 
     def test_const(self):
-        """Test const load conversion."""
+        """Test const load conversion - now converted to flow.add_imm."""
         converter = SSAConverter()
 
         instructions = [
@@ -381,9 +382,11 @@ class TestSSAConverterLoadInstructions(unittest.TestCase):
         ir_nodes = converter.convert(instructions)
 
         node = ir_nodes[0]
-        self.assertEqual(node.op, "const")
+        self.assertEqual(node.op, "add_imm")
+        self.assertEqual(node.engine, "flow")
         self.assertFalse(node.dest.is_vector)
-        self.assertEqual(len(node.uses), 0)  # No VReg uses for const
+        self.assertEqual(len(node.uses), 1)  # Uses zero scalar
+        self.assertEqual(node.uses[0], converter.zero_scalar_vreg)
 
     def test_vload(self):
         """Test vector load conversion."""

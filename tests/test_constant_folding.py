@@ -78,9 +78,10 @@ class TestPreAllocatedZeroRegisters(unittest.TestCase):
         ir_nodes = converter.convert(ops)
         
         # Only the const 42 should remain (add eliminated via identity)
+        # Const is now flow.add_imm
         self.assertEqual(len(ir_nodes), 1)
-        self.assertEqual(ir_nodes[0].op, "const")
-        self.assertEqual(ir_nodes[0].original_args[2], 42)
+        self.assertEqual(ir_nodes[0].op, "add_imm")
+        self.assertEqual(ir_nodes[0].original_args[3], 42)  # value is at index 3 for add_imm
 
 
 class TestZeroConstantOptimization(unittest.TestCase):
