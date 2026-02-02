@@ -4,3 +4,5 @@ trace.json
 .DS_Store
 
 .pytest_cache
+.kiro
+ir_dumps

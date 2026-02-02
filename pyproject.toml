@@ -21,3 +21,19 @@ dependencies = ["pytest", "hypothesis"]
 
 [tool.hatch.envs.test.scripts]
 run = "pytest tests -v && python tests/submission_tests.py"
+bench = "python tools/bench.py"
+
+[tool.hatch.envs.viz]
+dependencies = ["textual>=0.47.0"]
+
+[tool.hatch.envs.viz.scripts]
+run = "python tools/schedule_viz.py"
+
+[tool.hatch.envs.pypy]
+python = "pypy3"
+dependencies = ["pytest", "hypothesis"]
+
+[tool.hatch.envs.pypy.scripts]
+run = "python perf_takehome.py"
+test = "pytest tests -v"
+bench = "python tools/bench.py"

@@ -12,11 +12,9 @@ This standardized format eliminates type inconsistency and simplifies
 instruction rewriting during register allocation.
 """
 
-import time
 from pathlib import Path
 from problem import VLEN
 from .types import VReg, AddressState, IRNode
-from .scheduler import _record_timing
 
 IR_DUMP_DIR = Path("ir_dumps")
 
@@ -84,47 +82,62 @@ class SSAConverter:
         return (state.vreg, state.element_offset)
 
     def _try_synthesize_constant(self, target: int) -> tuple[str, int, int] | None:
-        """Try to synthesize target constant from existing constants using ALU.
-        
-        Returns (op, src1_value, src2_value) or None if not possible.
-        """
+        """Try to synthesize target constant from existing constants using ALU."""
         existing = list(self.const_vregs.keys())
+        
+        # Fast path: single operand synthesis
+        if 0 in existing:
+            if target == 1:
+                return ('==', 0, 0)
+            # Powers of 2 via left shift
+            if target > 0 and (target & (target - 1)) == 0:
+                shift = target.bit_length() - 1
+                if shift < 32 and shift in existing:
+                    return ('<<', 1 if 1 in existing else 0, shift)
+        
         if len(existing) < 2:
             return None
         
         MOD = 2**32
         
-        # Try all pairs of existing constants
+        # Prioritize cheap operations and common patterns
         for src1 in existing:
             for src2 in existing:
-                # Addition
-                if (src1 + src2) % MOD == target:
-                    return ('+', src1, src2)
-                # Subtraction
-                if (src1 - src2) % MOD == target:
-                    return ('-', src1, src2)
-                # XOR
+                # XOR (cheapest)
                 if (src1 ^ src2) == target:
                     return ('^', src1, src2)
-                # Left shift (src2 must be small)
-                if src2 < 32 and (src1 << src2) % MOD == target:
-                    return ('<<', src1, src2)
-                # Right shift
-                if src2 < 32 and (src1 >> src2) == target:
-                    return ('>>', src1, src2)
-                # Multiplication
-                if (src1 * src2) % MOD == target:
-                    return ('*', src1, src2)
+                # Addition/subtraction
+                if (src1 + src2) % MOD == target:
+                    return ('+', src1, src2)
+                if (src1 - src2) % MOD == target:
+                    return ('-', src1, src2)
+                # Shifts (only for small shift amounts)
+                if src2 < 8:  # Limit to reasonable shifts
+                    if (src1 << src2) % MOD == target:
+                        return ('<<', src1, src2)
+                    if (src1 >> src2) == target:
+                        return ('>>', src1, src2)
         
         return None
 
     def _resolve_vector_read(self, base: int) -> list[VReg]:
-        """Resolve a vector read, returning VRegs covering the range in order.
-
-        Returns a list of VRegs. If all 8 elements come from the same vector VReg,
-        returns a single-element list. If elements come from multiple scalars,
-        returns them in order (for coalescing).
-        """
+        """Resolve a vector read, returning VRegs covering the range in order."""
+        # Special case: reading from zero vector
+        if base == 0 and self.zero_vector_vreg is not None:
+            # Check if all elements are from zero vector
+            all_zero = True
+            for i in range(VLEN):
+                if base + i in self.addr_state:
+                    state = self.addr_state[base + i]
+                    if state.vreg != self.zero_vector_vreg:
+                        all_zero = False
+                        break
+                else:
+                    all_zero = False
+                    break
+            if all_zero:
+                return [self.zero_vector_vreg]
+        
         vregs: list[VReg] = []
         seen: set[int] = set()
         for i in range(VLEN):
@@ -139,8 +152,6 @@ class SSAConverter:
 
     def convert(self, instructions: list[tuple[str, tuple]], debug: bool = False) -> list[IRNode]:
         """Convert physical instructions to IR with virtual registers."""
-        start_time = time.perf_counter()
-
         ir_nodes = []
         for engine, args in instructions:
             node = self._convert_instruction(engine, args)
@@ -150,7 +161,6 @@ class SSAConverter:
         if debug:
             self._dump(ir_nodes)
 
-        _record_timing("ssa_convert", time.perf_counter() - start_time)
         return ir_nodes
 
     def _dump(self, ir_nodes: list[IRNode]) -> None:
@@ -396,16 +406,20 @@ class SSAConverter:
                     operand_vregs={2: (src1_vreg, 0), 3: (src2_vreg, 0)},
                     original_args=(alu_op, dest_addr, src1_val, src2_val),
                     uses=uses,
+                    is_constant=True,
+                    constant_value=value,
                 )
 
-            # Fallback: flow.add_imm using zero scalar
+            # Use pseudo-engine "const" - scheduler will pick load.const or flow.add_imm
             return IRNode(
-                engine="flow",
-                op="add_imm",
+                engine="const",  # Pseudo-engine, scheduler decides actual encoding
+                op="materialize",
                 dest=dest_vreg,
-                operand_vregs={2: (self.zero_scalar_vreg, 0)},
-                original_args=("add_imm", dest_addr, 0, value),
+                operand_vregs={2: (self.zero_scalar_vreg, 0)},  # For flow.add_imm fallback
+                original_args=("const", dest_addr, value),
                 uses=[self.zero_scalar_vreg],
+                is_constant=True,
+                constant_value=value,
             )
 
         elif op == "load_offset":
@@ -571,6 +585,8 @@ class SSAConverter:
 
     def _unique_vregs(self, vregs: list[VReg]) -> list[VReg]:
         """Return unique VRegs preserving first occurrence order."""
+        if len(vregs) <= 1:
+            return vregs
         seen: set[int] = set()
         result: list[VReg] = []
         for vreg in vregs:

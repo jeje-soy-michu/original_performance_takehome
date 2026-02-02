@@ -210,9 +210,10 @@ class KernelBuilder:
 
         addr_indices = self.alloc_scratch("addr_indices", length=1)
         addr_values = self.alloc_scratch("addr_values", length=1)
+        batch_i = self.alloc_scratch("batch_i", length=1)
+        tmp_idx_7 = self.alloc_scratch("tmp_idx_7", length=VLEN)
 
         for i in range(batch_size // VLEN):
-            batch_i = self.alloc_scratch(length=1)
             body.append(("load", ("const", batch_i, i * VLEN)))
             # Cache addresses: inp_indices_p + batch_i and inp_values_p + batch_i
             body.append(("alu", ("+", addr_indices, self.scratch["inp_indices_p"], batch_i)))
@@ -247,7 +248,6 @@ class KernelBuilder:
                     # Level 3: Indices can be 7-14, use nested vselects with 3 bits
 
                     # rel = idx - 7 gives 0-7
-                    tmp_idx_7 = self.alloc_scratch("tmp1", length=VLEN)
                     body.append(("valu", ("-", tmp_idx_7, tmp_idx, self.scratch_const(7))))
 
                     # bit0 = rel & 1
@@ -303,7 +303,7 @@ class KernelBuilder:
             # body.append(("store", ("vstore", addr_indices, tmp_idx)))
 
         self.ops.extend(body)
-        self.instrs = IRCompiler.compile(self.ops)
+        self.instrs = IRCompiler.compile(self.ops, use_cache=True)
 
 BASELINE = 147734
 

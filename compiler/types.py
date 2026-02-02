@@ -60,6 +60,8 @@ class IRNode:
     operand_vregs: dict[int, "tuple[VReg, int] | list[VReg]"]  # position → (VReg, offset) or list[VReg]
     original_args: tuple[Any, ...]  # kept for debugging
     uses: list[VReg] = field(default_factory=list)
+    is_constant: bool = False  # True if this produces a compile-time constant
+    constant_value: int | None = None  # The constant value if known
 
     def has_side_effect(self) -> bool:
         """Returns True if this instruction has observable side effects."""
