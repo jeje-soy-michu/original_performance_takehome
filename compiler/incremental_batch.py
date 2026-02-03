@@ -321,7 +321,30 @@ class IncrementalBatchScheduler:
             counts[batch_idx] = count
         return counts
 
-    def _get_priority_key(self, node: DepNode, depths: dict[int, int], batch_ready_counts: dict[int, int]) -> tuple:
+    def _build_reverse_deps(self) -> dict[int, list[int]]:
+        """Build reverse dependency map: node_id -> list of dependent node_ids."""
+        reverse_deps: dict[int, list[int]] = {id(n): [] for n in self.dep_nodes}
+        for node in self.dep_nodes:
+            for dep in node.deps:
+                reverse_deps[id(dep)].append(id(node))
+        return reverse_deps
+
+    def _compute_successor_counts(self, scheduled: set[int]) -> dict[int, int]:
+        """Count how many unscheduled nodes depend on each node."""
+        if not hasattr(self, '_reverse_deps'):
+            self._reverse_deps = self._build_reverse_deps()
+        
+        counts: dict[int, int] = {}
+        for node in self.dep_nodes:
+            nid = id(node)
+            if nid in scheduled:
+                continue
+            count = sum(1 for succ_id in self._reverse_deps[nid] if succ_id not in scheduled)
+            if count > 0:
+                counts[nid] = count
+        return counts
+
+    def _get_priority_key(self, node: DepNode, depths: dict[int, int], batch_ready_counts: dict[int, int], successor_counts: dict[int, int] = None) -> tuple:
         """Get priority key for node scheduling order."""
         ir = node.ir_node
         is_vload = ir.engine == "load" and ir.op == "vload"
@@ -329,9 +352,9 @@ class IncrementalBatchScheduler:
         batch_id = self.node_to_batch.get(id(node), 0)
         depth = depths.get(id(node), 0)
         ready_count = batch_ready_counts.get(batch_id, 0)
-        # Use stable tiebreaker (dest.id) instead of id(node) for determinism
+        succ_count = successor_counts.get(id(node), 0) if successor_counts else 0
         stable_id = ir.dest.id if ir.dest else 0
-        return (not is_vload, not is_real_load, -ready_count, batch_id, -depth, stable_id)
+        return (not is_vload, not is_real_load, -succ_count, -ready_count, batch_id, -depth, stable_id)
 
     def _get_ready_nodes(self, active_batches: list[int], scheduled: set[int], batch_progress: dict[int, int]) -> list[DepNode]:
         """Get all nodes that are ready to be scheduled."""
@@ -342,11 +365,11 @@ class IncrementalBatchScheduler:
             for node in self.batches[batch_idx]:
                 nid = id(node)
                 if nid not in scheduled and self._is_ready(node, scheduled):
-                    # Symmetry pruning: batch_N can't be ahead of batch_N-1
+                    # Symmetry pruning: batch_N can't be too far ahead of batch_N-1
                     instr_idx = self.batch_instr_idx.get(nid, 0)
                     if batch_idx > 0 and (batch_idx - 1) in active_batches:
                         prev_progress = batch_progress.get(batch_idx - 1, -1)
-                        if instr_idx > prev_progress + 1:  # Allow 1 instruction ahead
+                        if instr_idx > prev_progress + 5:  # Allow 5 instructions ahead
                             continue
                     ready.append(node)
         return ready
@@ -435,9 +458,11 @@ class IncrementalBatchScheduler:
                     break
                 break
 
-            # Precompute batch ready counts once per iteration (O(n) total, not O(n²))
+            # Precompute batch ready counts and successor counts
             batch_ready_counts = self._compute_batch_ready_counts(scheduled)
-            ready.sort(key=lambda n: self._get_priority_key(n, depths, batch_ready_counts))
+            if iteration % 100 == 1 or not hasattr(self, '_cached_successor_counts'):
+                self._cached_successor_counts = self._compute_successor_counts(scheduled)
+            ready.sort(key=lambda n: self._get_priority_key(n, depths, batch_ready_counts, self._cached_successor_counts))
 
             # Check for load stall: load engine idle but we have pending loads
             if self._can_schedule_at(current_cycle, "load", slots_used) and self._has_pending_loads(active_batches, scheduled):
